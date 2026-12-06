@@ -2,8 +2,11 @@
 
 Intent source: docs/reference.md, "Rigor, holds and proof", and review findings on that change.
 """
+import importlib.util
 import json
 from pathlib import Path
+import time
+from unittest import mock
 import subprocess
 import sys
 import tempfile
@@ -11,6 +14,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "lean.py"
+SPEC = importlib.util.spec_from_file_location("barline_core_rigor", ROOT / "barline" / "core.py")
+CORE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CORE)
 
 
 class RigorTests(unittest.TestCase):
@@ -183,55 +189,6 @@ class RigorTests(unittest.TestCase):
         c["checks"]["test"]["repeat"] = 0
         self.assertEqual(self.start(c, code=2)["faults"], ["Check test: repeat must be an integer from 1 to 100"])
 
-    # R8: fail-first against a base revision with the new test copied in.
-    def fail_first_fixture(self, guarded):
-        base = self.git("rev-parse", "HEAD").decode().strip()
-        (self.repo / "feature.py").write_text(f"VALUE = {guarded}\n")
-        tests = self.repo / "checks"
-        tests.mkdir()
-        (tests / "check_feature.py").write_text(
-            "import sys\nsys.path.insert(0, '.')\ntry:\n    import feature\nexcept ImportError:\n    sys.exit(3)\n"
-            "sys.exit(0 if feature.VALUE == 2 else 4)\n")
-        if guarded == "already":
-            (self.repo / "feature.py").write_text("VALUE = 2\n")
-            self.git("add", ".")
-            self.git("commit", "-qm", "feature exists on base")
-            base = self.git("rev-parse", "HEAD").decode().strip()
-        c = self.contract()
-        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check_feature.py"], "timeout_seconds": 10,
-                               "repeat": 2, "fail_first": {"base": base, "paths": ["checks"]}}
-        return c
-
-    def test_fail_first_passes_when_test_rejects_base(self):
-        self.start(self.fail_first_fixture(2))
-        e = self.run_check()
-        self.assertEqual(e["status"], "PASS")
-        self.assertEqual([(r["phase"], r["exit_code"]) for r in e["runs"]],
-                         [("fail-first", 3), ("repeat", 0), ("repeat", 0)])
-        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
-
-    def test_fail_first_fails_when_test_never_failed(self):
-        self.start(self.fail_first_fixture("already"))
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "FAIL")
-        self.assertIn("never failed", e["detail"])
-        self.assertEqual([r["phase"] for r in e["runs"]], ["fail-first"])
-
-    def test_fail_first_missing_base_blocks_and_cleans_up(self):
-        c = self.fail_first_fixture(2)
-        c["checks"]["test"]["fail_first"]["base"] = "0" * 40
-        self.start(c)
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "BLOCKED")
-        self.assertIn("0" * 40, e["detail"])
-        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
-
-    def test_fail_first_paths_must_stay_inside_repository(self):
-        c = self.contract()
-        c["checks"]["test"]["fail_first"] = {"base": "a" * 40, "paths": ["../outside"]}
-        self.assertEqual(self.start(c, code=2)["faults"],
-                         ["Check test: fail_first needs a base revision and relative test paths inside the repository"])
-
     # R9: spin refusal per check per tree.
     def test_third_run_on_twice_failed_tree_is_refused(self):
         marker = self.root / "runs"
@@ -287,28 +244,6 @@ class RigorTests(unittest.TestCase):
         self.assertIn("spin", codes)
         self.assertNotIn("check-missing", codes)
 
-    # Review finding: fail_first paths cannot name the whole tree, Git metadata or an escaping link.
-    def test_fail_first_rejects_root_and_git_paths(self):
-        for path in (".", "./", ".git", "checks/.git/config", "/tmp/x"):
-            c = self.contract()
-            c["checks"]["test"]["fail_first"] = {"base": "a" * 40, "paths": [path]}
-            self.assertEqual(self.start(c, task="t" + str(abs(hash(path))), code=2)["faults"],
-                             ["Check test: fail_first needs a base revision and relative test paths inside the repository"],
-                             path)
-
-    def test_fail_first_refuses_link_that_leaves_repository(self):
-        outside = self.root / "outside"
-        outside.mkdir()
-        (outside / "check.py").write_text("import sys; sys.exit(1)\n")
-        (self.repo / "checks").symlink_to(outside, target_is_directory=True)
-        c = self.contract()
-        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check.py"], "timeout_seconds": 10,
-                               "fail_first": {"base": self.head(), "paths": ["checks"]}}
-        self.start(c)
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "BLOCKED")
-        self.assertIn("symbolic link", e["detail"])
-
     # Review finding: an unverified PASS on a dirty tree is missing verification, not a dirty-tree problem.
     def test_unverified_ci_receipt_on_dirty_tree_is_missing(self):
         self.start(self.contract(required_external=["repo-ci"]))
@@ -328,13 +263,6 @@ class RigorTests(unittest.TestCase):
     def test_reviewed_pr_task_uses_final_adversarial_review(self):
         self.start(self.contract(mode="pr", rigor="reviewed",
                                  required_external=["repo-ci", "final-adversarial-review"]))
-
-    # Independent review findings on the first version of this change.
-    def test_fail_first_base_must_be_a_full_commit_id(self):
-        c = self.contract()
-        c["checks"]["test"]["fail_first"] = {"base": "main", "paths": ["checks"]}
-        self.assertEqual(self.start(c, code=2)["faults"],
-                         ["Check test: fail_first base must be a full commit id, so the frozen contract pins it"])
 
     def test_repeat_stops_when_a_run_changes_the_tree(self):
         source = self.repo / "source.txt"
@@ -362,42 +290,6 @@ class RigorTests(unittest.TestCase):
         e = self.run_check(code=1)
         self.assertEqual(e["status"], "BLOCKED")
 
-    def test_fail_first_refuses_nested_link_in_selected_tree(self):
-        c = self.fail_first_fixture(2)
-        (self.repo / "checks" / "link").symlink_to(self.root)
-        self.start(c)
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "BLOCKED")
-        self.assertIn("symbolic link", e["detail"])
-
-    def test_fail_first_refuses_base_link_ancestor_before_writing(self):
-        outside = self.root / "outside"
-        outside.mkdir()
-        (self.repo / "checks").symlink_to(outside, target_is_directory=True)
-        self.git("add", ".")
-        self.git("commit", "-qm", "base has a linked folder")
-        base = self.head()
-        self.git("rm", "-q", "checks")
-        (self.repo / "checks" / "deep").mkdir(parents=True)
-        (self.repo / "checks" / "deep" / "check.py").write_text("import sys; sys.exit(1)\n")
-        c = self.contract()
-        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/deep/check.py"], "timeout_seconds": 10,
-                               "fail_first": {"base": base, "paths": ["checks/deep/check.py"]}}
-        self.start(c)
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "BLOCKED")
-        self.assertEqual(list(outside.iterdir()), [])
-
-    def test_failed_worktree_setup_leaves_no_worktree(self):
-        hook = self.repo / ".git" / "hooks" / "post-checkout"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        c = self.fail_first_fixture(2)
-        self.start(c)
-        e = self.run_check(code=1)
-        self.assertEqual(e["status"], "BLOCKED")
-        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
-
     def test_conflicted_task_only_points_to_its_successor(self):
         self.start(self.contract())
         self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
@@ -412,6 +304,153 @@ class RigorTests(unittest.TestCase):
 
     def test_non_object_contract_reports_faults(self):
         self.assertEqual(self.start([], code=2)["faults"], ["Contract must be a JSON object"])
+
+    # R8: fail-first runs the unchanged tests on a pinned commit that holds them over the old code.
+    def tests_first(self, script=None):
+        (self.repo / "checks").mkdir()
+        (self.repo / "checks" / "check_feature.py").write_text(script or (
+            "import sys\nsys.path.insert(0, '.')\ntry:\n    import feature\nexcept ImportError:\n    sys.exit(3)\n"
+            "sys.exit(0 if feature.VALUE == 2 else 4)\n"))
+        self.git("add", ".")
+        self.git("commit", "-qm", "tests first")
+        commit = self.head()
+        (self.repo / "feature.py").write_text("VALUE = 2\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "feature")
+        c = self.contract()
+        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check_feature.py"], "timeout_seconds": 10,
+                               "repeat": 2, "fail_first": {"commit": commit, "paths": ["checks"]}}
+        return c, commit
+
+    def worktrees(self):
+        return self.git("worktree", "list", "--porcelain").decode().count("worktree ")
+
+    def test_fail_first_passes_when_tests_reject_old_code(self):
+        c, _ = self.tests_first()
+        self.start(c)
+        e = self.run_check()
+        self.assertEqual(e["status"], "PASS")
+        self.assertEqual([(r["phase"], r["exit_code"]) for r in e["runs"]],
+                         [("fail-first", 3), ("repeat", 0), ("repeat", 0)])
+        self.assertEqual(self.worktrees(), 1)
+
+    def test_fail_first_fails_when_tests_never_failed(self):
+        c, _ = self.tests_first("import sys\nsys.exit(0)\n")
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "FAIL")
+        self.assertIn("never failed", e["detail"])
+
+    def test_fail_first_commit_must_be_a_full_commit_id(self):
+        c = self.contract()
+        c["checks"]["test"]["fail_first"] = {"commit": "main", "paths": ["checks"]}
+        self.assertEqual(self.start(c, code=2)["faults"],
+                         ["Check test: fail_first commit must be a full commit id, so the frozen contract pins it"])
+
+    def test_fail_first_refuses_a_ref_named_like_a_commit_id(self):
+        c, _ = self.tests_first()
+        # Git reads a 40-hex name as an object id in this SHA-1 repository, so use the other id length.
+        fake = "a" * 64
+        self.git("branch", fake, "HEAD")
+        c["checks"]["test"]["fail_first"]["commit"] = fake
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("is not that commit", e["detail"])
+        self.assertEqual(self.worktrees(), 1)
+
+    def test_fail_first_paths_must_match_the_commit(self):
+        c, _ = self.tests_first()
+        (self.repo / "checks" / "check_feature.py").write_text("import sys; sys.exit(0)\n")
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("differ from fail-first commit", e["detail"])
+
+    def test_fail_first_paths_must_be_tracked(self):
+        c, _ = self.tests_first()
+        (self.repo / ".gitignore").write_text("checks/extra.py\n")
+        (self.repo / "checks" / "extra.py").write_text("ignored\n")
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("untracked or ignored", e["detail"])
+
+    def test_fail_first_paths_stay_inside_repository(self):
+        for path in ("../outside", ".", "./", ".git", "checks/.git/config", "/tmp/x"):
+            c = self.contract()
+            c["checks"]["test"]["fail_first"] = {"commit": "a" * 40, "paths": [path]}
+            self.assertEqual(self.start(c, task="t" + str(abs(hash(path))), code=2)["faults"],
+                             ["Check test: fail_first needs a commit and relative test paths inside the repository"], path)
+
+    def test_signal_on_old_code_is_not_proof(self):
+        c, _ = self.tests_first()
+        c["checks"]["test"]["argv"] = [sys.executable, "-B", "-c",
+            "import os,pathlib,signal,sys; sys.exit(0) if pathlib.Path('feature.py').exists() else os.kill(os.getpid(), signal.SIGTERM)"]
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("signal", e["detail"])
+
+    def test_failed_worktree_setup_leaves_no_worktree(self):
+        c, _ = self.tests_first()
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertEqual(self.worktrees(), 1)
+        logs = self.root / "session-logs"
+        self.assertEqual(sorted(x.name for x in logs.iterdir() if x.is_dir()), [])
+
+    # Review finding: a tree change seen between repeats is final, even if a later snapshot matches again.
+    def test_repeat_change_seen_midway_is_inconclusive(self):
+        c = self.contract()
+        c["checks"]["test"]["repeat"] = 3
+        self.start(c)
+        state = json.loads(self.state.read_text())
+        real = CORE.snapshot
+        calls = []
+        def flicker(repo, readonly=False):
+            result = real(repo, readonly)
+            calls.append(1)
+            if len(calls) == 2:
+                result = dict(result, fingerprint="moved")
+            return result
+        with mock.patch.object(CORE, "snapshot", side_effect=flicker):
+            e = CORE.execute(state, state["tasks"]["one"], "test", self.state, task_id="one")
+        self.assertEqual(e["status"], "INCONCLUSIVE")
+        self.assertEqual(len(e["runs"]), 1)
+
+    # Review finding: one deadline covers ledger saves, the leader and its group.
+    def test_timeout_includes_time_spent_saving(self):
+        e = {}
+        def slow_save(path, value):
+            time.sleep(0.3)
+        with open(self.root / "log", "wb") as out, mock.patch.object(CORE, "save", side_effect=slow_save):
+            rc, detail = CORE.launch([sys.executable, "-c", "import time; time.sleep(0.2)"], self.repo, out, 0.1,
+                                     e, {}, self.state)
+        self.assertIsNone(rc)
+        self.assertTrue(detail)
+
+    # Review finding: a superseded task's only real step is its successor.
+    def test_superseded_task_shows_only_its_successor(self):
+        self.start(self.contract())
+        self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
+        self.start(self.contract(owner_request="follow-up"), task="two", follows="one")
+        holds = self.call("gate", "--task", "one", code=1)["holds"]
+        self.assertEqual([h["code"] for h in holds], ["superseded"])
+
+    def test_paused_and_exhausted_task_diagnoses_before_resuming(self):
+        self.start(self.contract())
+        for n in ("first cause", "second cause"):
+            self.call("hypothesis", "--task", "one", "--description", n, "--result", "failed")
+        self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
+        holds = {h["code"]: h for h in self.call("gate", "--task", "one", code=1)["holds"]}
+        self.assertTrue(holds["paused"]["next"].startswith("diagnose --task one"), holds["paused"]["next"])
+        self.assertTrue(holds["hypotheses-exhausted"]["next"].startswith("diagnose --task one"))
+        self.assertTrue(holds["check-missing"]["next"].startswith("First clear hypotheses-exhausted"))
 
     # R10, R11: briefs carry only matching guidance and never write the ledger.
     def brief(self, role, task="one"):
