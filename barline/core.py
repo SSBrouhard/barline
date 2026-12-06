@@ -137,14 +137,6 @@ def admit(task):
     require(task["failed_hypotheses"] < 2, "Two failed repair hypotheses; diagnosis checkpoint required")
 
 
-def safe_relative(path):
-    # Path(".").parts is empty, so an empty parts tuple means the whole tree.
-    if not isinstance(path, str) or not path.strip() or path.startswith("-"):
-        return False
-    parts = Path(path).parts
-    return bool(parts) and not Path(path).is_absolute() and ".." not in parts and ".git" not in parts
-
-
 def contract(c):
     # Collect every fault so one refusal names all of them instead of looping fix-retry.
     if not isinstance(c, dict):
@@ -180,16 +172,8 @@ def contract(c):
             if "repeat" in check:
                 need(type(check["repeat"]) is int and 1 <= check["repeat"] <= 100,
                      f"Check {name}: repeat must be an integer from 1 to 100")
-            if "fail_first" in check:
-                proof = check["fail_first"]
-                need(isinstance(proof, dict) and isinstance(proof.get("paths"), list) and proof["paths"] and
-                     all(safe_relative(p) for p in proof["paths"]),
-                     f"Check {name}: fail_first needs a commit and relative test paths inside the repository")
-                # A branch or tag can move after a PASS; only a commit id keeps the frozen contract's meaning.
-                commit = proof.get("commit") if isinstance(proof, dict) else None
-                need(isinstance(commit, str) and len(commit) in (40, 64) and
-                     all(ch in "0123456789abcdef" for ch in commit),
-                     f"Check {name}: fail_first commit must be a full commit id, so the frozen contract pins it")
+            # Refused rather than ignored, so no contract can believe this proof ran.
+            need("fail_first" not in check, f"Check {name}: fail_first is not supported by this version")
     external = c.get("required_external")
     if "required_external" in c and need(isinstance(external, list) and all(isinstance(k, str) for k in external),
                                          "External requirements must be a list of names"):
@@ -207,6 +191,15 @@ def contract(c):
     if faults:
         raise Denied("; ".join(faults), faults)
     return c
+
+
+def proof_complete(check, e):
+    """A PASS for a check with repeat must carry every configured run; an older release recorded one."""
+    if e["status"] != "PASS" or "repeat" not in check:
+        return True
+    runs = e.get("runs")
+    return (isinstance(runs, list) and len(runs) == check["repeat"] and
+            all(r.get("exit_code") == e.get("expected_exit", 0) for r in runs))
 
 
 def failures_on(t, name, fingerprint):
@@ -267,8 +260,12 @@ def holds_for(t, task_id, now, latest, missing, external):
         holds.append(hold("superseded", "soft", "Contract superseded by task " + t["superseded_by"],
                           "Continue in task " + t["superseded_by"]))
     if t["work_state"] == "PAUSED":
-        holds.append(hold("paused", "fixed", "Task is paused",
-                          f"durable --task {task_id} --location RECEIPT, then resume --task {task_id} --expect FINGERPRINT"))
+        saved = t.get("checkpoint_snapshot", {}).get("fingerprint")
+        step = f"durable --task {task_id} --location RECEIPT, then resume --task {task_id} --expect {saved}"
+        if saved != now["fingerprint"]:
+            # resume refuses a tree that differs from the checkpoint.
+            step = f"Restore the checkpoint tree (fingerprint {saved}), then " + step
+        holds.append(hold("paused", "fixed", "Task is paused", step))
     if t["failed_hypotheses"] >= 2:
         holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses",
                           f"checkpoint --task {task_id} --output PATH --next NOTE, "
@@ -299,7 +296,8 @@ def gate(t, now=None, task_id="TASK"):
     now = snapshot(t["repo"]) if now is None else now
     # A newer attempt supersedes the old one even if its source no longer matches.
     attempts = {e["check"]: e for e in t["evidence"]}
-    latest = {name: e for name, e in attempts.items() if e["fingerprint"] == now["fingerprint"]}
+    latest = {name: e for name, e in attempts.items() if e["fingerprint"] == now["fingerprint"] and
+              proof_complete(t["contract"]["checks"].get(name, {}), e)}
     missing = [name for name in t["contract"]["checks"] if name not in latest]
     failed = [name for name, e in latest.items() if e["status"] == "FAIL"]
     blocked = [name for name, e in latest.items() if e["status"] == "BLOCKED"]
@@ -442,10 +440,14 @@ def launch(argv, cwd, out, timeout, e, s, state_path):
             raise subprocess.TimeoutExpired(argv, timeout)
         # The run is not over while processes it started in its group are still working.
         while group_alive(p.pid):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 kill_group(p.pid)
                 return None, "Processes started by the check were still running at the timeout; owned process group terminated"
-            time.sleep(0.05)
+            time.sleep(min(0.05, remaining))
+        if time.monotonic() > deadline:
+            # The group may have ended during the last sleep, after the deadline had already passed.
+            raise subprocess.TimeoutExpired(argv, timeout)
         return rc, ""
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
         kill_group(p.pid)
@@ -455,44 +457,6 @@ def launch(argv, cwd, out, timeout, e, s, state_path):
         kill_group(p.pid)
         p.wait()
         raise
-
-
-@contextlib.contextmanager
-def commit_tree(repo, proof, parent):
-    """Disposable detached checkout of the pinned tests-first commit, inside a folder this attempt owns."""
-    repo = Path(repo)
-    # Replacement refs could swap a commit's contents while its id stays the same.
-    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
-    def plain_git(*args):
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
-    commit = proof["commit"]
-    probe = plain_git("rev-parse", "--verify", "--quiet", "--end-of-options", commit + "^{commit}")
-    require(probe.returncode == 0, f"Fail-first commit not found: {commit}")
-    require(probe.stdout.decode().strip() == commit,
-            f"Fail-first name {commit} resolves to {probe.stdout.decode().strip()}, so it is not that commit")
-    paths = ["--", *proof["paths"]]
-    # Every test input must be tracked, so the tree fingerprint invalidates a PASS when it changes.
-    require(not plain_git("ls-files", "--others", *paths).stdout,
-            "Fail-first paths contain untracked or ignored files; commit them or narrow the paths")
-    require(plain_git("ls-files", "--error-unmatch", *paths).returncode == 0,
-            "Fail-first paths are not tracked in the current tree")
-    require(plain_git("diff", "--quiet", commit, *paths).returncode == 0,
-            f"Fail-first paths differ from fail-first commit {commit}; the proven tests must be the current tests")
-    parent.mkdir()
-    destination = parent / "tree"
-    try:
-        added = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "--quiet",
-                                str(destination), commit], capture_output=True, env=env)
-        require(added.returncode == 0,
-                added.stderr.decode(errors="replace").strip() or "Could not check out the fail-first commit")
-        yield destination
-    finally:
-        # Remove only this attempt's checkout and folder; Git may register it before a hook fails.
-        plain_git("worktree", "remove", "--force", str(destination))
-        shutil.rmtree(parent, ignore_errors=True)
-        listed = plain_git("worktree", "list", "--porcelain").stdout.decode(errors="replace")
-        if f"worktree {destination}\n" in listed or f"worktree {destination.resolve()}\n" in listed:
-            plain_git("worktree", "prune")
 
 
 def execute(s, t, name, state_path, task_id="TASK"):
@@ -515,9 +479,8 @@ def execute(s, t, name, state_path, task_id="TASK"):
          "head": before["head"], "log": str(log),
          "detail": "Check started without a recorded completion; verify owned process before rerunning",
          "environment": {"python": sys.version.split()[0], "platform": sys.platform}, "time": time.time()}
-    proof = c.get("fail_first")
     repeat = c.get("repeat", 1)
-    runs = [] if proof or "repeat" in c else None
+    runs = [] if "repeat" in c else None
     if runs is not None:
         e["runs"] = runs
     t["evidence"].append(e)
@@ -527,37 +490,21 @@ def execute(s, t, name, state_path, task_id="TASK"):
     rc, status, detail = None, "BLOCKED", ""
     try:
         with log.open("wb") as out:
-            if proof:
-                out.write(f"== fail-first on {proof['commit']} ==\n".encode())
-                out.flush()
-                try:
-                    with commit_tree(t["repo"], proof, logs / (rid + "-fail-first")) as tree:
-                        rc, detail = launch(c["argv"], tree, out, timeout, e, s, state_path)
-                except Denied as exc:
-                    detail = str(exc)
-                else:
-                    runs.append({"phase": "fail-first", "exit_code": rc})
-                    if not detail and rc is not None and rc < 0:
-                        detail = f"Fail-first run ended by signal {-rc}; a killed run is not a test failure"
-                    elif not detail and rc == expected:
-                        status, detail = "FAIL", (f"Check never failed: it passed on commit {proof['commit']}, "
-                                                  "so it cannot reject the old code")
+            for index in range(repeat):
+                if runs is not None:
+                    out.write(f"== run {index + 1} of {repeat} ==\n".encode())
+                    out.flush()
+                rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
+                if runs is not None:
+                    runs.append({"phase": "repeat", "exit_code": rc, **({"detail": detail} if detail else {})})
+                if detail or rc != expected:
+                    break
+                # Each later run must see the same source; a change once seen stays final even if undone.
+                if index < repeat - 1 and snapshot(t["repo"])["fingerprint"] != before["fingerprint"]:
+                    status, detail = "INCONCLUSIVE", "A repeat run changed the source; rerun after inspecting changes"
+                    break
             if not detail:
-                for index in range(repeat):
-                    if runs is not None:
-                        out.write(f"== run {index + 1} of {repeat} ==\n".encode())
-                        out.flush()
-                    rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
-                    if runs is not None and not detail:
-                        runs.append({"phase": "repeat", "exit_code": rc})
-                    if detail or rc != expected:
-                        break
-                    # Each later run must see the same source; a change once seen stays final even if undone.
-                    if index < repeat - 1 and snapshot(t["repo"])["fingerprint"] != before["fingerprint"]:
-                        status, detail = "INCONCLUSIVE", "A repeat run changed the source; rerun after inspecting changes"
-                        break
-                if not detail:
-                    status = "PASS" if rc == expected else "FAIL"
+                status = "PASS" if rc == expected else "FAIL"
     except OSError as exc:
         detail = str(exc)
     finally:
