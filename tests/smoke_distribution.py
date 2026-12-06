@@ -101,6 +101,36 @@ def smoke(python):
 
         enroll(binding, repo, state, 'installed-session')
         require(native(binding, repo, 'installed-session') == {}, 'Accepted native stop did not allow completion')
+        config, bindings = root / 'native-hooks.json', root / 'sessions'
+        setup_args = ['--client', 'codex', '--config', config, '--bindings-dir', bindings]
+        preview = json_run([commands['barline-hook'], 'install', *setup_args])
+        require(not preview['applied'] and not config.exists(), 'Setup preview changed native settings')
+        json_run([commands['barline-hook'], 'install', *setup_args, '--apply'])
+        selected = json_run([commands['barline-hook'], 'enroll', '--client', 'codex',
+                             '--session-id', 'selected-session', '--repo', repo, '--state', state,
+                             '--task', 'one', '--bindings-dir', bindings])
+        require(Path(selected['binding']).is_file(), 'Installed session enrollment missing')
+        json_run([commands['barline-hook'], 'unenroll', '--client', 'codex',
+                  '--session-id', 'selected-session', '--bindings-dir', bindings])
+        json_run([commands['barline-hook'], 'uninstall', *setup_args, '--apply'])
+        require(json.loads(config.read_text()) == {'hooks': {}}, 'Uninstall retained hook registration')
+        ag_config = root / 'antigravity-hooks.json'
+        ag_args = ['--client', 'antigravity', '--config', ag_config, '--bindings-dir', bindings]
+        json_run([commands['barline-hook'], 'install', *ag_args, '--apply'])
+        ag_selected = json_run([commands['barline-hook'], 'enroll', '--client', 'antigravity',
+                                '--session-id', 'ag-session', '--repo', repo, '--state', state,
+                                '--task', 'one', '--bindings-dir', bindings])
+        require(Path(ag_selected['binding']).is_file(), 'Installed Antigravity session enrollment missing')
+        ag_stop = {'hookEventName': 'Stop', 'conversationId': 'ag-session', 'cwd': str(repo),
+                   'executionNum': 0, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': True,
+                   'continuationActive': False}
+        require(json_run([commands['barline-hook'], 'native', '--client', 'antigravity',
+                          '--bindings-dir', bindings], payload=json.dumps(ag_stop)) == {'decision': ''},
+                'Accepted Antigravity stop did not allow completion')
+        json_run([commands['barline-hook'], 'unenroll', '--client', 'antigravity',
+                  '--session-id', 'ag-session', '--bindings-dir', bindings])
+        json_run([commands['barline-hook'], 'uninstall', *ag_args, '--apply'])
+        require(json.loads(ag_config.read_text()) == {}, 'Antigravity uninstall retained hook registration')
         source.write_text('edited\n')
         stale = cli('gate', '--task', 'one', expected=1)
         require(stale['validation'] != 'PASS' and 'test' in stale['missing'], stale)
@@ -129,6 +159,7 @@ def smoke(python):
         print(json.dumps({'status': 'PASS', 'version': installed['version'],
                           'checks': ['installed module and console commands', 'check PASS',
                                      'edit invalidates evidence', 'native allow and block',
+                                     'reversible setup and exact-session enrollment',
                                      'supervised observe', 'generated recovery and resume',
                                      'recovered hook enrollment', 'recovery console command']}))
 

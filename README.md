@@ -4,7 +4,7 @@
 
 Coding agents can report success after checking the wrong files, reusing an old pass or losing the evidence needed to resume. Barline records a task's agreed outcome, runs named checks and ties their results to the exact Git checkout. Edit a file or switch branches and the earlier pass becomes stale.
 
-One lead owns the task and its ledger; specialist agents can help. Optional completion hooks let Claude Code, Codex CLI and Grok CLI consult the same gate before finishing.
+One lead owns the task and its ledger; specialist agents can help. Optional completion hooks let Antigravity, Claude Code, Codex CLI and Grok CLI consult the same gate before finishing.
 
 Experimental software, formerly Lean Harness. Python 3.10+, Git and macOS or Linux are required; use WSL on Windows. No third-party runtime dependencies or services.
 
@@ -82,7 +82,7 @@ For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/
 ## Continue from here
 
 - [Checks, linked tasks, checkpoints and recovery](https://github.com/SSBrouhard/barline/blob/main/docs/reference.md)
-- [Optional completion hook setup and tested client limits](https://github.com/SSBrouhard/barline/blob/main/docs/completion-hooks.md)
+- [Optional completion hook setup and tested client limits](https://github.com/SSBrouhard/barline/blob/main/docs/completion-hooks.md) (`barline-hook install`, `doctor`, `uninstall`, `enroll`, `unenroll`; package installation alone never activates guards)
 - [Optional T3 guide](https://github.com/SSBrouhard/barline/blob/main/examples/t3/README.md) and [npm contract example](https://github.com/SSBrouhard/barline/blob/main/examples/contracts/npm.json)
 - [Building and publishing](https://github.com/SSBrouhard/barline/blob/main/docs/releasing.md)
 
