@@ -464,6 +464,40 @@ class RigorTests(unittest.TestCase):
         self.assertIn("spin", codes)
         self.assertNotIn("check-failed", codes)
 
+    # Review finding: after checkpointing for spin, the step is diagnose while paused, not resume first.
+    def test_paused_spin_points_to_diagnose(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        self.run_check(code=1)
+        self.run_check(code=1)
+        self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "diagnose spin")
+        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        self.assertTrue(spin["next"].startswith("diagnose --task one"), spin["next"])
+        self.call("diagnose", "--task", "one", "--new-evidence", "fixture reproducer shows a new cause")
+        self.assertNotIn("spin", [h["code"] for h in self.call("gate", "--task", "one", code=1)["holds"]])
+
+    # Review finding: an older ledger may hold a later non-FAIL attempt on a twice-failed tree.
+    def test_spun_tree_with_later_blocked_attempt_shows_spin(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        self.run_check(code=1)
+        self.run_check(code=1)
+        state = json.loads(self.state.read_text())
+        evidence = state["tasks"]["one"]["evidence"]
+        evidence.append({**evidence[-1], "attempt_id": "check-late", "status": "BLOCKED", "exit_code": None})
+        self.state.write_text(json.dumps(state))
+        holds = self.call("gate", "--task", "one", code=1)["holds"]
+        self.assertEqual([h["code"] for h in holds if h["code"] in ("spin", "check-blocked")], ["spin"])
+        self.assertTrue(holds[0]["next"].startswith("Verify and clean up its owned process"), holds[0]["next"])
+
+    # Review finding: observe must report the contract-invalid hold rather than fail to observe.
+    def test_observe_reports_invalid_stored_contract_as_a_hold(self):
+        self.start(self.contract())
+        state = json.loads(self.state.read_text())
+        state["tasks"]["one"]["contract"]["rigor"] = "reviewed"
+        self.state.write_text(json.dumps(state))
+        result = self.call("observe", "--task", "one")
+        self.assertEqual(result["validation"], "BLOCKED")
+        self.assertEqual([h["code"] for h in result["holds"]], ["contract-invalid"])
+
     # Review finding: resume refuses a moved tree, so the paused step says to restore it first.
     def test_paused_hold_names_tree_restore_when_tree_moved(self):
         self.start(self.contract())

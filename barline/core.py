@@ -202,6 +202,16 @@ def contract_faults(c):
     return []
 
 
+def legacy_shape(c):
+    """Validate a stored contract without this version's new rules, which gate reports as a hold."""
+    require(isinstance(c, dict), "Invalid task contract")
+    shape = {k: v for k, v in c.items() if k not in ("rigor", "deliverable")}
+    if isinstance(c.get("checks"), dict):
+        shape["checks"] = {name: {k: v for k, v in check.items() if k not in ("repeat", "fail_first")}
+                           if isinstance(check, dict) else check for name, check in c["checks"].items()}
+    contract(shape)
+
+
 def admit_contract(t):
     faults = contract_faults(t["contract"])
     if faults:
@@ -238,20 +248,24 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     def hold(code, kind, message, step):
         return {"code": code, "kind": kind, "message": message, "next": step}
     run = f"run --task {task_id} --check "
-    def spin(name):
+    def spin(name, first=""):
         return hold("spin", "soft", f"Check {name} failed twice on this exact tree",
-                    f"Change the tree before rerunning, or checkpoint --task {task_id} "
+                    first + f"Change the tree before rerunning, or checkpoint --task {task_id} "
                     f"--output PATH --next NOTE, then diagnose --task {task_id} --new-evidence NEW")
     # A check missing here may still be refused by run when this tree already failed it twice.
     holds = [spin(name) if failures_on(t, name, now["fingerprint"]) >= 2 else
              hold("check-missing", "fixed", f"Check {name} has no attempt on this tree", run + name)
              for name in missing]
     for name, e in latest.items():
+        # run refuses a third attempt on a twice-failed tree, whatever the latest attempt was.
+        spun = failures_on(t, name, now["fingerprint"]) >= 2
         if e["status"] == "FAIL":
-            # run refuses a third attempt on this tree, so spin recovery is the only real step.
-            holds.append(spin(name) if failures_on(t, name, now["fingerprint"]) >= 2 else
+            holds.append(spin(name) if spun else
                          hold("check-failed", "fixed", f"Check {name} failed on this tree",
                               "Fix the cause, then " + run + name))
+        elif spun:
+            holds.append(spin(name, "Verify and clean up its owned process; then " if e["status"] == "BLOCKED"
+                              else "Inspect the changes; then " if e["status"] == "INCONCLUSIVE" else ""))
         elif e["status"] == "BLOCKED":
             holds.append(hold("check-blocked", "fixed", f"Check {name} did not complete",
                               "Verify and clean up its owned process, then " + run + name))
@@ -314,10 +328,15 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
             elif h["code"] == "paused":
                 h["next"] = diagnose + ", then " + h["next"]
     admission = next((c for c in ("hypotheses-exhausted", "paused") if c in codes), None)
-    if admission:
-        for h in holds:
-            if h["code"].startswith("check-") or h["code"] == "spin":
-                h["next"] = f"First clear {admission}; then " + h["next"]
+    for h in holds:
+        if h["code"] == "spin" and "paused" in codes:
+            # Already checkpointed; diagnose needs the task still paused, and resume would undo that.
+            h["next"] = f"diagnose --task {task_id} --new-evidence NEW, while the task is still paused"
+        elif h["code"] == "spin" and admission:
+            # The spin step is already the checkpoint-plus-diagnose path that clears the exhausted hold.
+            pass
+        elif admission and h["code"].startswith("check-"):
+            h["next"] = f"First clear {admission}; then " + h["next"]
     return holds
 
 
@@ -384,7 +403,7 @@ def observation_task(state, task, repo=None):
         require(type(s.get("tasks")) is dict and task in s["tasks"], "Exact enrolled task is missing")
         t = s["tasks"][task]
         require(type(t) is dict, "Invalid task record")
-        contract(t["contract"])
+        legacy_shape(t["contract"])
         require(t["work_state"] in ("ACTIVE", "PAUSED") and
                 t["scope_outcome"] in ("unknown", "not-met", "met") and
                 type(t["failed_hypotheses"]) is int and t["failed_hypotheses"] >= 0,
