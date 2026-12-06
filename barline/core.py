@@ -147,7 +147,8 @@ def safe_relative(path):
 
 def contract(c):
     # Collect every fault so one refusal names all of them instead of looping fix-retry.
-    require(isinstance(c, dict), "Contract must be a JSON object")
+    if not isinstance(c, dict):
+        raise Denied("Contract must be a JSON object", ["Contract must be a JSON object"])
     faults = []
     def need(condition, message):
         if not condition:
@@ -181,11 +182,14 @@ def contract(c):
                      f"Check {name}: repeat must be an integer from 1 to 100")
             if "fail_first" in check:
                 proof = check["fail_first"]
-                need(isinstance(proof, dict) and isinstance(proof.get("base"), str) and
-                     proof["base"].strip() and not proof["base"].startswith("-") and
-                     isinstance(proof.get("paths"), list) and proof["paths"] and
+                need(isinstance(proof, dict) and isinstance(proof.get("paths"), list) and proof["paths"] and
                      all(safe_relative(p) for p in proof["paths"]),
                      f"Check {name}: fail_first needs a base revision and relative test paths inside the repository")
+                # A branch or tag can move after a PASS; only a commit id keeps the frozen contract's meaning.
+                base = proof.get("base") if isinstance(proof, dict) else None
+                need(isinstance(base, str) and len(base) in (40, 64) and
+                     all(ch in "0123456789abcdef" for ch in base),
+                     f"Check {name}: fail_first base must be a full commit id, so the frozen contract pins it")
     external = c.get("required_external")
     if "required_external" in c and need(isinstance(external, list) and all(isinstance(k, str) for k in external),
                                          "External requirements must be a list of names"):
@@ -269,6 +273,15 @@ def holds_for(t, task_id, now, latest, missing, external):
         holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses",
                           f"checkpoint --task {task_id} --output PATH --next NOTE, "
                           f"then diagnose --task {task_id} --new-evidence NEW"))
+    # A conflicted or superseded task refuses run and assess met, so only its successor step is real.
+    final = [h for h in holds if h["code"] in ("contract-conflict", "superseded")]
+    if final:
+        return final
+    admission = next((h["code"] for h in holds if h["code"] in ("paused", "hypotheses-exhausted")), None)
+    if admission:
+        for h in holds:
+            if h["code"].startswith("check-") or h["code"] == "spin":
+                h["next"] = f"First clear {admission}; then " + h["next"]
     return holds
 
 
@@ -389,13 +402,31 @@ def observe(state, task, repo=None):
         return result
 
 
+def group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def launch(argv, cwd, out, timeout, e, s, state_path):
     """Run one owned process group; returns (exit code, interruption detail)."""
+    deadline = time.monotonic() + timeout
     p = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         e["process_group"] = p.pid
         save(state_path, s)
-        return p.wait(timeout=timeout), ""
+        rc = p.wait(timeout=timeout)
+        # The run is not over while processes it started in its group are still working.
+        while group_alive(p.pid):
+            if time.monotonic() >= deadline:
+                os.killpg(p.pid, signal.SIGKILL)
+                return None, "Processes started by the check were still running at the timeout; owned process group terminated"
+            time.sleep(0.05)
+        return rc, ""
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
         os.killpg(p.pid, signal.SIGKILL)
         p.wait()
@@ -414,31 +445,38 @@ def base_tree(repo, proof, destination):
                             "--end-of-options", proof["base"] + "^{commit}"], capture_output=True)
     require(probe.returncode == 0, f"Fail-first base revision not found: {proof['base']}")
     commit = probe.stdout.decode().strip()
-    git(repo, "worktree", "add", "--detach", "--quiet", str(destination), commit)
     try:
+        # Git can register the worktree before a hook fails, so cleanup must cover creation too.
+        git(repo, "worktree", "add", "--detach", "--quiet", str(destination), commit)
         root = destination.resolve()
         for relative in proof["paths"]:
             source, target = repo / relative, destination / relative
             require(source.exists() or source.is_symlink(), f"Fail-first path missing from current tree: {relative}")
-            require(source.resolve().is_relative_to(repo.resolve()),
-                    f"Fail-first path resolves outside the repository: {relative}")
+            # Links are refused outright: their meaning changes between the two trees.
+            linked = [source] + (list(source.rglob("*")) if source.is_dir() and not source.is_symlink() else [])
+            require(not any(item.is_symlink() for item in linked),
+                    f"Fail-first path contains a symbolic link: {relative}")
+            ancestor = destination
+            for part in Path(relative).parts[:-1]:
+                ancestor = ancestor / part
+                require(not ancestor.is_symlink(), f"Fail-first path crosses a symbolic link in the base tree: {relative}")
+            require(not target.is_symlink(), f"Fail-first path is a symbolic link in the base tree: {relative}")
             target.parent.mkdir(parents=True, exist_ok=True)
             require(target.parent.resolve().is_relative_to(root), f"Fail-first path escapes the base tree: {relative}")
-            if target.is_dir() and not target.is_symlink():
+            if target.is_dir():
                 shutil.rmtree(target)
-            elif target.exists() or target.is_symlink():
+            elif target.exists():
                 target.unlink()
-            if source.is_dir() and not source.is_symlink():
-                shutil.copytree(source, target, symlinks=True)
+            if source.is_dir():
+                shutil.copytree(source, target)
             else:
-                shutil.copy2(source, target, follow_symlinks=False)
+                shutil.copy2(source, target)
         yield destination
     finally:
-        removed = subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(destination)],
-                                 capture_output=True)
-        if removed.returncode:
-            shutil.rmtree(destination, ignore_errors=True)
-            subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(destination)],
+                       capture_output=True)
+        shutil.rmtree(destination, ignore_errors=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True)
 
 
 def execute(s, t, name, state_path, task_id="TASK"):
@@ -494,7 +532,8 @@ def execute(s, t, name, state_path, task_id="TASK"):
                     rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
                     if runs is not None and not detail:
                         runs.append({"phase": "repeat", "exit_code": rc})
-                    if detail or rc != expected:
+                    # Each later run must see the same source, or the passes certify different trees.
+                    if detail or rc != expected or snapshot(t["repo"])["fingerprint"] != before["fingerprint"]:
                         break
                 if not detail:
                     status = "PASS" if rc == expected else "FAIL"

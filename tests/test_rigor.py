@@ -54,6 +54,9 @@ class RigorTests(unittest.TestCase):
             args += ["--follows", follows]
         return self.call(*args, code=code)
 
+    def head(self):
+        return self.git("rev-parse", "HEAD").decode().strip()
+
     def run_check(self, task="one", code=0):
         return self.call("run", "--task", task, "--check", "test", code=code)
 
@@ -216,16 +219,16 @@ class RigorTests(unittest.TestCase):
 
     def test_fail_first_missing_base_blocks_and_cleans_up(self):
         c = self.fail_first_fixture(2)
-        c["checks"]["test"]["fail_first"]["base"] = "no-such-revision"
+        c["checks"]["test"]["fail_first"]["base"] = "0" * 40
         self.start(c)
         e = self.run_check(code=1)
         self.assertEqual(e["status"], "BLOCKED")
-        self.assertIn("no-such-revision", e["detail"])
+        self.assertIn("0" * 40, e["detail"])
         self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
 
     def test_fail_first_paths_must_stay_inside_repository(self):
         c = self.contract()
-        c["checks"]["test"]["fail_first"] = {"base": "HEAD", "paths": ["../outside"]}
+        c["checks"]["test"]["fail_first"] = {"base": "a" * 40, "paths": ["../outside"]}
         self.assertEqual(self.start(c, code=2)["faults"],
                          ["Check test: fail_first needs a base revision and relative test paths inside the repository"])
 
@@ -288,7 +291,7 @@ class RigorTests(unittest.TestCase):
     def test_fail_first_rejects_root_and_git_paths(self):
         for path in (".", "./", ".git", "checks/.git/config", "/tmp/x"):
             c = self.contract()
-            c["checks"]["test"]["fail_first"] = {"base": "HEAD", "paths": [path]}
+            c["checks"]["test"]["fail_first"] = {"base": "a" * 40, "paths": [path]}
             self.assertEqual(self.start(c, task="t" + str(abs(hash(path))), code=2)["faults"],
                              ["Check test: fail_first needs a base revision and relative test paths inside the repository"],
                              path)
@@ -300,11 +303,11 @@ class RigorTests(unittest.TestCase):
         (self.repo / "checks").symlink_to(outside, target_is_directory=True)
         c = self.contract()
         c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check.py"], "timeout_seconds": 10,
-                               "fail_first": {"base": "HEAD", "paths": ["checks"]}}
+                               "fail_first": {"base": self.head(), "paths": ["checks"]}}
         self.start(c)
         e = self.run_check(code=1)
         self.assertEqual(e["status"], "BLOCKED")
-        self.assertIn("outside the repository", e["detail"])
+        self.assertIn("symbolic link", e["detail"])
 
     # Review finding: an unverified PASS on a dirty tree is missing verification, not a dirty-tree problem.
     def test_unverified_ci_receipt_on_dirty_tree_is_missing(self):
@@ -325,6 +328,90 @@ class RigorTests(unittest.TestCase):
     def test_reviewed_pr_task_uses_final_adversarial_review(self):
         self.start(self.contract(mode="pr", rigor="reviewed",
                                  required_external=["repo-ci", "final-adversarial-review"]))
+
+    # Independent review findings on the first version of this change.
+    def test_fail_first_base_must_be_a_full_commit_id(self):
+        c = self.contract()
+        c["checks"]["test"]["fail_first"] = {"base": "main", "paths": ["checks"]}
+        self.assertEqual(self.start(c, code=2)["faults"],
+                         ["Check test: fail_first base must be a full commit id, so the frozen contract pins it"])
+
+    def test_repeat_stops_when_a_run_changes_the_tree(self):
+        source = self.repo / "source.txt"
+        c = self.contract(f"import pathlib; p=pathlib.Path({str(source)!r}); "
+                          "p.write_text('x\\n' if p.read_text() == 'original\\n' else 'original\\n')")
+        c["checks"]["test"]["repeat"] = 2
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "INCONCLUSIVE")
+        self.assertEqual(len(e["runs"]), 1)
+
+    def test_run_waits_for_processes_the_check_started(self):
+        marker = self.root / "child-finished"
+        child = f"import time,pathlib; time.sleep(0.5); pathlib.Path({str(marker)!r}).write_text('done')"
+        self.start(self.contract(f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}])"))
+        e = self.run_check()
+        self.assertEqual(e["status"], "PASS")
+        self.assertTrue(marker.exists())
+
+    def test_leftover_process_past_timeout_blocks(self):
+        child = "import time; time.sleep(30)"
+        c = self.contract(f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}])")
+        c["checks"]["test"]["timeout_seconds"] = 1
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+
+    def test_fail_first_refuses_nested_link_in_selected_tree(self):
+        c = self.fail_first_fixture(2)
+        (self.repo / "checks" / "link").symlink_to(self.root)
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("symbolic link", e["detail"])
+
+    def test_fail_first_refuses_base_link_ancestor_before_writing(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.repo / "checks").symlink_to(outside, target_is_directory=True)
+        self.git("add", ".")
+        self.git("commit", "-qm", "base has a linked folder")
+        base = self.head()
+        self.git("rm", "-q", "checks")
+        (self.repo / "checks" / "deep").mkdir(parents=True)
+        (self.repo / "checks" / "deep" / "check.py").write_text("import sys; sys.exit(1)\n")
+        c = self.contract()
+        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/deep/check.py"], "timeout_seconds": 10,
+                               "fail_first": {"base": base, "paths": ["checks/deep/check.py"]}}
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_failed_worktree_setup_leaves_no_worktree(self):
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        c = self.fail_first_fixture(2)
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
+
+    def test_conflicted_task_only_points_to_its_successor(self):
+        self.start(self.contract())
+        self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
+        holds = self.call("gate", "--task", "one", code=1)["holds"]
+        self.assertEqual([h["code"] for h in holds], ["contract-conflict"])
+
+    def test_paused_task_steps_name_the_admission_hold_first(self):
+        self.start(self.contract())
+        self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
+        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "check-missing"][0]
+        self.assertTrue(hold["next"].startswith("First clear paused"), hold["next"])
+
+    def test_non_object_contract_reports_faults(self):
+        self.assertEqual(self.start([], code=2)["faults"], ["Contract must be a JSON object"])
 
     # R10, R11: briefs carry only matching guidance and never write the ledger.
     def brief(self, role, task="one"):
