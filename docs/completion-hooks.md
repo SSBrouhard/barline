@@ -5,6 +5,81 @@ Installed use: replace `python3 -B /absolute/path/to/barline/hooks/stop.py` in t
 
 The shared guard observes one explicitly enrolled native lead session and task. It never runs checks, assesses acceptance, records CI/review receipts, fetches evidence or changes a ledger. Client protocol adapters and opt-in registration are separate from this shared boundary. No configuration is activated by adding these files.
 
+## Reversible setup
+
+`barline-hook` provides reversible `install`, `doctor`, `uninstall` and `unenroll` commands. Package installation alone never registers or activates hooks.
+
+```sh
+barline-hook install --client codex              # preview only
+barline-hook install --client codex --apply      # explicitly register two hooks
+barline-hook doctor --client codex
+barline-hook uninstall --client codex --apply    # remove only these registrations
+```
+
+For source use, replace `barline-hook` with `python3 -B /absolute/barline/hooks/stop.py`.
+Choose one client (`antigravity`, `claude`, `codex`, or `grok`). Defaults are
+`~/.gemini/config/hooks.json` (Antigravity; use `--config /absolute/repo/.agents/hooks.json` for workspace scope),
+`$CLAUDE_CONFIG_DIR/settings.json` (otherwise `~/.claude/settings.json`),
+`$CODEX_HOME/hooks.json` (otherwise `~/.codex/hooks.json`), and
+`$GROK_HOME/hooks/barline.json` (otherwise `~/.grok/hooks/barline.json`).
+Use `--config /absolute/file.json` for an app-specific supported settings file.
+Antigravity uses top-level named hooks (`"barline"`) with flat `PreInvocation` and `Stop` handler arrays; Claude, Codex and Grok use grouped `UserPromptSubmit` and `Stop` arrays under `"hooks"`.
+The optional `--bindings-dir /absolute/external/directory` defaults during setup
+to `~/.local/state/barline/bindings`. Setup prints its exact paths, preserves
+unrelated settings/hooks and config symlinks, and changes no trust settings,
+compatibility scanning, ledger or session enrollment. Invalid config is refused.
+An existing disabled `"barline"` hook (`"enabled": false`) in Antigravity or a manual fixed-binding Barline hook is also refused during install,
+so it cannot silently conflict with directory mode.
+Uninstall preserves manual fixed-binding registrations; review them separately.
+`doctor` reports configuration only, not proof that the native client ran a hook.
+
+Installed hooks select a file keyed by the **exact client and native session ID**,
+not by checkout, agent name, latest task or a transcript guess. An absent session
+file is inert; an existing broken/mismatched enrollment blocks completion. Children
+remain excluded. A valid foreign compatibility envelope is ignored in this mode,
+so Grok can keep its unrelated Claude-compatible hooks. Explicit `--binding`
+mode retains strict wrong-client rejection.
+
+Enroll only after the native client has provided its real session ID and the
+lead has created the actual Barline task. Use the directory printed by setup:
+
+```sh
+barline-hook enroll --client codex --session-id ACTUAL_NATIVE_SESSION_ID \
+  --repo /absolute/target-checkout --state /external/session.json --task exact-task \
+  --bindings-dir /absolute/external/directory
+```
+
+A wrapper app may start the native session outside the task's repository. In that case
+also pass `--cwd /absolute/native-working-directory`. This explicitly binds both
+the native working directory and the task checkout: matching one cannot substitute
+for the other. Wrapper-app thread or agent IDs are not automatically native
+provider session IDs. Get identities from that exact session's authoritative
+provider records. Recovery may replace them; re-enroll explicitly, never guess.
+
+Enrollment returns the exact binding path for the existing `handoff --binding ...`
+command. It never overwrites an enrollment. For a successor or retirement:
+
+```sh
+barline-hook unenroll --client codex --session-id ACTUAL_NATIVE_SESSION_ID \
+  --bindings-dir /absolute/external/directory
+```
+
+This archives the context without deleting its history or ledger. Explicitly
+enroll the successor afterward. Retirement does not require valid task evidence.
+For a corrupt context, supply the exact target `--repo` as well as the client,
+native session ID and bindings directory; it archives the raw context for recovery.
+Uninstall removes registrations while retaining
+contexts; reinstall reactivates any remaining enrollments. Unenroll retired
+sessions first if that is not intended. Preserve the installed Python environment:
+removing its executable before uninstalling hooks can make clients fail open.
+
+### App launch boundaries
+
+Native CLI support does not automatically establish wrapper-app or alternative launch-mode support.
+App-server, ACP, sandboxed, and wrapper-app modes require their own loading, trust, Stop and handoff verification.
+Use disposable task evidence and exact native identities, retire test enrollments
+after testing, and record the observed app/version/mode below before claiming support.
+
 `gate` and `status` retain their existing ledger-writing behavior. Hooks use the new read-only `observe` boundary instead:
 
 ```sh
@@ -26,7 +101,7 @@ All enrolled requests carry these normalized fields:
 | Field | Meaning |
 | --- | --- |
 | `binding` | Explicit absolute adapter-context path outside every target checkout in the ledger |
-| `client` | `claude`, `codex` or `grok` |
+| `client` | `antigravity`, `claude`, `codex` or `grok` |
 | `session_id` | Exact native session identity |
 | `role` | `lead`, after the native adapter has rejected child/fork/irrelevant events |
 | `repo` | Canonical absolute checkout from the native event |
@@ -53,7 +128,7 @@ Lifecycle `turn` receives the current native `turn_id`. It shares observation's 
 
 Explicit `handoff` adds `reason` (`progress`, `input` or `external-blocker`) and nonempty `next`. The operation reads the current native turn from the external context itself. A caller-supplied `turn_id` cannot select a different turn. It records that identity, the current fingerprint and ledger-content digest. An agent must use this explicit operation before returning a non-completion handoff; prose in a final response cannot create one. A later turn, changed source or changed ledger invalidates the record. Repeated unchanged Stop observations return the same decision without changing context or acceptance.
 
-Context operations use an existing exclusive nonblocking lock and atomic replacement. Contention asks the caller to retry the same event. Native prompt failures permit input with diagnostic context for Claude/Codex; Grok discards allowed prompt context. Completion failures still block. Only explicit enrollment can create that context lock. All target ledger, log, source and index bytes remain unchanged during shared operations; enrollment, turn, handoff and native rejection diagnostics write only adapter context.
+Context operations use an existing exclusive nonblocking lock and atomic replacement. Contention asks the caller to retry the same event. Native prompt failures permit input with diagnostic context for Antigravity (via `injectSteps` without `terminationBehavior: "terminate"`) and Claude/Codex; Grok discards allowed prompt context. Completion failures still block. Only explicit enrollment can create that context lock. All target ledger, log, source and index bytes remain unchanged during shared operations; enrollment, turn, handoff and native rejection diagnostics write only adapter context.
 
 ## Stop decisions
 
@@ -71,11 +146,11 @@ The core cannot authenticate lead-recorded acceptance, external verification or 
 
 ## Native command adapters
 
-`hooks/stop.py native --client claude|codex|grok [--binding /external/context.json] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. The adapter translates complete, valid pause, explicit handoff and not-applicable into `{}`. For completion, it translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. After native normalization recognizes a valid `UserPromptSubmit`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt. Claude/Codex receive diagnostic `additionalContext`; Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. The input/normalization and evaluation workers share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
+`hooks/stop.py native --client antigravity|claude|codex|grok [--binding /external/context.json | --bindings-dir /external/bindings] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. For Claude, Codex and Grok, the adapter translates complete, valid pause, explicit handoff and not-applicable into `{}` and translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. For Antigravity, `Stop` translates allowed completion, valid pause, explicit handoff, irrelevant terminations and not-applicable into `{"decision":""}` and translates blocking conditions and errors into `{"decision":"continue","reason":"..."}` (the documented Antigravity signal to re-enter the loop). After native normalization recognizes a valid `UserPromptSubmit` or Antigravity `PreInvocation`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt: Claude/Codex receive diagnostic `additionalContext`, Antigravity receives a diagnostic `injectSteps` `systemMessage` without terminating, and Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. The input/normalization and evaluation workers share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
 
-An omitted binding means the optional guard is not enrolled. An explicitly configured binding must exist and match. No latest-session discovery or automatic enrollment occurs. Native event kind and known child/fork metadata are checked before binding reads, including Codex children that share their parent's `session_id`. Unknown or malformed identity metadata blocks rather than selecting the parent. Child events, teardown, interruption and API-failure events return `{}` as irrelevant, never a completion receipt. Grok Stop is applicable only for `reason: end_turn`; shutdown and channel closure cannot keep a native turn alive.
+An omitted binding means the optional guard is not enrolled. An explicitly configured binding must exist and match. No latest-session discovery or automatic enrollment occurs. Native event kind and known child/fork metadata are checked before binding reads, including Codex children that share their parent's `session_id`. Unknown or malformed identity metadata blocks rather than selecting the parent. Child events, teardown, interruption and API-failure events return irrelevant allow responses (`{"decision":""}` for Antigravity `Stop`, `{}` otherwise), never a completion receipt. Grok `Stop` is applicable only for `reason: end_turn`; Antigravity `Stop` is applicable only for `terminationReason: NO_TOOL_CALL` (cancellation, error, invocation-cap and budget-cap terminations are treated as irrelevant so hooks never keep a terminated loop alive).
 
-The identity fields are Claude `session_id`/`prompt_id`, Codex `session_id`/`turn_id`, and Grok `sessionId`/`promptId`. Grok supports its camelCase `hookEventName` with snake_case values and its compatibility `hook_event_name` with PascalCase values; contradictory names block. The Claude and Codex adapters reject Grok envelopes, so loading the wrong compatibility registration cannot silently report acceptance. This is a workflow guard, not an authenticated security boundary. Named custom agents, children and forks with child metadata are deliberately excluded from lead enrollment.
+The identity fields are Antigravity `conversationId` (plus optional `turnId` if supplied), Claude `session_id`/`prompt_id`, Codex `session_id`/`turn_id`, and Grok `sessionId`/`promptId`. Antigravity's documented `PreInvocation` and `Stop` payloads do not currently carry a native per-turn ID, so `handoff` stays disabled until one is supplied while `PASS` and valid `PAUSED` checkpoints allow stopping; mid-turn `PreInvocation` calls (`invocationNum > 0`) return `{}` without mutating context or accumulating repeated `systemMessage` steps. Grok supports its camelCase `hookEventName` with snake_case values and its compatibility `hook_event_name` with PascalCase values; contradictory names block. Explicit `--binding` registrations reject foreign client envelopes so loading the wrong compatibility registration cannot silently report acceptance. This is a workflow guard, not an authenticated security boundary. Named custom agents, children and forks with child metadata are deliberately excluded from lead enrollment.
 
 ### Explicit enrollment
 
@@ -104,25 +179,34 @@ python3 -B /absolute/path/to/barline/hooks/stop.py handoff \
 
 `--reason` accepts `progress`, `input` or `external-blocker`. The command reads the identity and current turn directly from the chosen binding; agents do not copy IDs out of model text. It records a non-completion handoff bound to that turn, fingerprint and ledger digest. This does not grant permission for any additional work, change the task's acceptance, or create a PASS. New native prompts clear the old handoff. Source or ledger changes invalidate it. If the binding is broken, recover the explicit configuration before recording a handoff; do not bypass the guard by inventing identity.
 
-Repeated unchanged rejection returns stable diagnosis/handoff feedback. Minimal rejection history lives only in the external context and compares the observed fingerprint, ledger digest and blocking reason. A changed tree with the same missing-check reason is not called an unchanged rejection. Documented `stop_hook_active` (or Grok `stopHookActive`) markers retain this history across synthetic continuations, whether a continuation reuses or changes native turn identity; prompt wording is never used. Duplicate delivery is idempotent. A marker never allows completion, records a handoff or resumes repairs automatically. The hook cannot force endless continuation: client cancellation, native caps and failures remain possible, with acceptance unchanged.
+Repeated unchanged rejection returns stable diagnosis/handoff feedback. Minimal rejection history lives only in the external context and compares the observed fingerprint, ledger digest and blocking reason. A changed tree with the same missing-check reason is not called an unchanged rejection. Documented `stop_hook_active` (Grok `stopHookActive`, Antigravity `continuationActive`) markers retain this history across synthetic continuations, whether a continuation reuses or changes native turn identity; prompt wording is never used. Duplicate delivery is idempotent. A marker never allows completion, records a handoff or resumes repairs automatically. The hook cannot force endless continuation: client cancellation, native caps and failures remain possible, with acceptance unchanged.
 
-Grok's `backgroundTasks` and `sessionCrons` arrays must both be present and empty before the adapter permits a `complete` decision. Missing arrays are unknown, not empty. Account for pending work or scheduled wakeups through a valid pause or explicit non-completion handoff. That handoff preserves the distinction between waiting and accepted completion.
+Grok's `backgroundTasks` and `sessionCrons` arrays must both be present and empty before the adapter permits a `complete` decision, and Antigravity's `fullyIdle` boolean must be present and `true`. Missing fields are unknown, not idle. Account for pending background work or scheduled wakeups through a valid pause or explicit non-completion handoff. That handoff preserves the distinction between waiting and accepted completion.
 
 ### Optional registration examples
 
 The files under `hooks/examples/` are inactive examples with placeholder absolute paths:
 
+- `antigravity.json` uses `--client antigravity` in Antigravity's top-level named-hook format (`"barline"` with flat `PreInvocation` and `Stop` arrays).
 - `claude.json` uses `--client claude` and a Claude-specific external binding.
 - `codex.json` uses `--client codex` and a separate Codex binding.
 - `grok.json` uses `--client grok` and a separate Grok binding.
 
-Each example registers synchronous `UserPromptSubmit` and `Stop` command hooks with native timeout 10 seconds and evaluator timeout 5 seconds. Replace paths and explicitly enroll the intended session before opting in. Select only the example for the client you intend to run; do not install all examples into shared settings. Review existing hook registrations and use exactly one registration per event for this guard. Duplicated deliveries are harmless to acceptance but can contend on the context lock. A contended prompt remains allowed with a retry diagnostic where the client supports context; a contended Stop blocks.
+Each example registers synchronous pre-turn (`PreInvocation` for Antigravity, `UserPromptSubmit` for Claude/Codex/Grok) and `Stop` command hooks with native timeout 10 seconds and evaluator timeout 5 seconds. Replace paths and explicitly enroll the intended session before opting in. Select only the example for the client you intend to run; do not install all examples into shared settings. Review existing hook registrations and use exactly one registration per event for this guard. Duplicated deliveries are harmless to acceptance but can contend on the context lock. A contended prompt remains allowed with a retry diagnostic where the client supports context; a contended Stop blocks.
 
-Grok scans Claude-compatible hook sources by default. If using the Grok example, separately review the user's Grok compatibility configuration and disable Claude hook scanning with `[compat.claude] hooks = false` in the appropriate Grok TOML layer. Do not automatically edit user configuration or trust settings. If Claude-compatible sources remain active, a Claude adapter receiving a Grok event blocks and identifies the mismatch. Registering this guard through multiple native and compatibility sources can produce duplicate feedback. Keep each integration isolated and inspect the client's actual hook inventory before any native support claim.
+Grok scans Claude-compatible hook sources by default. These older **explicit-binding** examples reject a wrong-client event; do not place the Claude example in a source that Grok also scans without reviewing that conflict. The directory-mode installer ignores valid foreign envelopes and needs no change to compatibility scanning. Preserve unrelated hooks and trust settings; do not disable vendor scanning wholesale merely to install Barline. Inspect the actual hook inventory before claiming native support.
 
 ### Verification boundary
 
-Process fixtures in `tests/fixtures/hooks/` are source-derived examples, not native captures. They verify stdin/stdout/exit translation, read-only target observation, malformed and missing context, child filtering, native identities, handoffs, repeated rejection and deadline behavior. They cannot establish that a particular installed client loads, trusts or enforces its hooks. Native support must be recorded separately with the exact version, launch mode, isolated configuration and observed outcomes. No client configuration is activated by these examples. T3-mediated paths are unverified.
+### Setup and wrapper-app validation, 2026-10-27
+
+The directory-mode installer was validated on macOS with Claude Code 2.1.311 inside T3 Code `0.1.3-nightly.20261027.3754`: an enrolled session blocked nonpassing `Stop`, accepted an explicit `input` handoff, cleared that handoff on the next prompt, and allowed completion on a current-tree `PASS`, while an unenrolled conversation completed without Barline intervention. Disposable enrollments were retired afterward; registration remains inert for unenrolled sessions.
+
+These observations cover only that exact Claude launch mode. Antigravity (CLI, App, IDE, and ACP), Codex app-server, and Grok ACP modes have not yet had live native smoke validation and require separate observed testing before claiming native enforcement. Registration is not automatic task enrollment and native failure behavior can still fail open.
+
+### Fixture verification
+
+Process fixtures in `tests/fixtures/hooks/` are source-derived examples, not native captures. They verify stdin/stdout/exit translation, read-only target observation, malformed and missing context, child filtering, native identities, handoffs, repeated rejection and deadline behavior for Antigravity, Claude Code, Codex CLI and Grok CLI. They cannot establish that a particular installed client loads, trusts or enforces its hooks. Native support must be recorded separately with the exact version, launch mode, isolated configuration and observed outcomes. No client configuration is activated by these examples.
 
 ### Native validation status, 2026-10-20
 
@@ -138,4 +222,4 @@ These are observed workflow guards, not guarantees that a client cannot stop. Na
 
 The smoke fixtures used explicitly selected existing configured model routes; credentials stayed in process memory/environment. No global/fleet hook activation or trust configuration was changed. Test processes were stopped or exited; local disposable fixtures and sanitized outcome receipts remain under the originating task's work/native-smoke directory. Exact commands, outcomes, recovery rebinding evidence and remaining coverage limits are recorded under [PORT-86](https://linear.app/stephen-portfolio/issue/PORT-86). Interactive Claude trust, other versions/modes, other operating systems and T3-mediated paths remain unverified. Revalidate after native protocol or trust changes, and enroll a fresh binding after recovery.
 
-The protocol sources consulted for this adapter implementation are the official [Claude Code hooks reference](https://code.claude.com/docs/en/hooks), [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks#stop), and [Grok CLI hooks guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md). Native timeout/crash/malformed-output behavior can fail open, particularly in Grok. A client stopping despite a guard failure is a protection limit, never evidence that Barline passed.
+The protocol sources consulted for this adapter implementation are the official [Antigravity hooks documentation](https://antigravity.google/docs/hooks.md), [Claude Code hooks reference](https://code.claude.com/docs/en/hooks), [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks#stop), and [Grok CLI hooks guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md). Native timeout/crash/malformed-output behavior can fail open across clients (including Antigravity and Grok). A client stopping despite a guard failure is a protection limit, never evidence that Barline passed.

@@ -18,13 +18,25 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from barline import core as lean
+from barline.setup import CLIENTS, configure, session_binding
 
-CLIENTS = ('claude', 'codex', 'grok')
 MAX_REQUEST = 1024 * 1024
 
 
 def blocked(reason):
     return {'decision': 'block', 'reason': str(reason)[:2000]}
+
+
+def native_blocked(client, reason):
+    if client == 'antigravity':
+        return {'decision': 'continue', 'reason': str(reason)[:2000]}
+    return blocked(reason)
+
+
+def native_allow(client, event_name=None):
+    if client == 'antigravity' and event_name == 'Stop':
+        return {'decision': ''}
+    return {}
 
 
 def supervise(request, timeout=5, worker='_evaluate'):
@@ -116,6 +128,9 @@ def validate_identity(request, context):
     required_text(context['session_id'], 'Native session identity')
     lean.require(absolute(request.get('repo'), 'Native checkout') == absolute(context.get('repo'), 'Enrolled checkout'),
                  'Native checkout differs from enrollment')
+    lean.require(absolute(request.get('native_cwd', request.get('repo')), 'Native working directory') ==
+                 absolute(context.get('native_cwd', context.get('repo')), 'Enrolled native working directory'),
+                 'Native working directory differs from enrollment')
     required_text(context.get('task'), 'Exact enrolled task')
     absolute(context.get('state'), 'Enrolled ledger')
     lean.require('turn_id' in context and (context['turn_id'] is None or
@@ -132,7 +147,10 @@ def validate_identity(request, context):
 
 
 def binding_identity(context):
-    return {key: context[key] for key in ('client', 'session_id', 'role', 'repo', 'state', 'task')}
+    identity = {key: context[key] for key in ('client', 'session_id', 'role', 'repo', 'state', 'task')}
+    if 'native_cwd' in context:
+        identity['native_cwd'] = context['native_cwd']
+    return identity
 
 
 def decision(context, observation, turn_id):
@@ -176,6 +194,7 @@ def dispatch(request):
         session = required_text(request.get('session_id'), 'Native session identity')
         repo = absolute(request.get('repo'), 'Checkout')
         state = absolute(request.get('state'), 'Ledger')
+        native_cwd = absolute(request.get('native_cwd') or str(repo), 'Native working directory')
         task = required_text(request.get('task'), 'Exact task')
         observation = lean.observe(state, task, repo)
         outside(path, observation)
@@ -186,6 +205,8 @@ def dispatch(request):
             lean.require(not path.exists(), 'Binding already enrolled')
             lean.save(path, {'version': 1, 'client': request['client'], 'session_id': session,
                 'role': 'lead', 'repo': str(repo), 'state': str(state), 'task': task,
+                'native_cwd': str(native_cwd),
+                'repos': observation['repos'],
                 'turn_id': None, 'handoff': None})
         return {'decision': 'enrolled', 'binding': str(path), 'task': task}
     # Read once before taking a lock to reject a moved context that would cause a
@@ -204,10 +225,16 @@ def dispatch(request):
             turn = request.get('turn_id')
             lean.require(turn is None or isinstance(turn, str), 'Invalid native turn identity')
             turn = turn if turn and turn.strip() else None
-            if context.get('turn_id') != turn:
-                context.update(turn_id=turn, handoff=None)
+            turn_changed = context.get('turn_id') != turn
+            guidance_needed = turn is not None and not context.get('guidance_sent')
+            if turn_changed or (request.get('client') == 'antigravity' and guidance_needed):
+                if turn_changed:
+                    context.update(turn_id=turn, handoff=None)
+                if request.get('client') == 'antigravity' and guidance_needed:
+                    context['guidance_sent'] = True
                 lean.save(path, context)
-            return {'decision': 'context-updated', 'handoff_available': turn is not None}
+            return {'decision': 'context-updated', 'handoff_available': turn is not None,
+                    'turn_changed': turn_changed, 'guidance_needed': guidance_needed}
         if operation == 'handoff':
             # Read identity only from native context; caller-supplied turn IDs do
             # not authorize a handoff or replace the current prompt identity.
@@ -232,35 +259,82 @@ IRRELEVANT = {'SessionStart', 'SessionEnd', 'SubagentStart', 'SubagentStop',
 GROK_EVENTS = {'stop': 'Stop', 'user_prompt_submit': 'UserPromptSubmit',
                **{''.join(('_' + c.lower()) if c.isupper() else c for c in name).lstrip('_'): name
                   for name in IRRELEVANT}}
+ANTIGRAVITY_IRRELEVANT = {'SessionStart', 'PreToolUse', 'PostToolUse', 'PostInvocation',
+                          'SubagentStart', 'SubagentStop', 'SubagentEnd'}
+ANTIGRAVITY_STOP_IRRELEVANT = {'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS',
+                               'MAX_TOKEN_BUDGET_EXCEEDED', 'ERROR', 'USER_CANCELED',
+                               'TERMINAL_STEP_TYPE', 'TERMINAL_CUSTOM_HOOK', 'INJECTED_RESPONSE'}
+ANTIGRAVITY_KEYS = ('conversationId', 'continuationActive', 'terminationReason',
+                    'fullyIdle', 'invocationNum', 'executionNum')
+GROK_KEYS = ('sessionId', 'promptId', 'stopHookActive')
+SNAKE_KEYS = ('hook_event_name', 'session_id', 'prompt_id', 'turn_id', 'stop_hook_active')
+
+
+def _check_child_metadata(event):
+    for key in ('agent_id', 'agent_type', 'subagentType', 'subagent_type',
+                'parent_session_id', 'parentSessionId', 'parent_thread_id'):
+        value = event.get(key)
+        lean.require(value is None or isinstance(value, str), 'Ambiguous child metadata: ' + key)
+        if value:
+            return True
+    for key in ('is_subagent', 'isSubagent', 'forked', 'is_fork', 'isFork'):
+        value = event.get(key)
+        lean.require(value is None or type(value) is bool, 'Ambiguous child/fork metadata: ' + key)
+        if value:
+            return True
+    return False
 
 
 def normalize(event, client):
     """Reject irrelevant/child events before touching any selected binding."""
     lean.require(isinstance(event, dict), 'Native input must be an object')
+    if client == 'antigravity':
+        lean.require(not any(key in event for key in SNAKE_KEYS + GROK_KEYS),
+                     'Wrong client adapter: Antigravity envelopes use conversationId and hookEventName')
+        name = required_text(event.get('hookEventName'), 'Antigravity event kind')
+        if name in ANTIGRAVITY_IRRELEVANT:
+            return None
+        lean.require(name in ('Stop', 'PreInvocation'), 'Unsupported Antigravity event kind')
+        if _check_child_metadata(event):
+            return None
+        if name == 'PreInvocation':
+            invocation = event.get('invocationNum', 0)
+            lean.require(type(invocation) is int and invocation >= 0, 'Invalid Antigravity invocationNum')
+            if invocation > 0:
+                return None
+        else:
+            reason = event.get('terminationReason')
+            if reason in ANTIGRAVITY_STOP_IRRELEVANT:
+                return None
+            lean.require(reason == 'NO_TOOL_CALL',
+                         'Antigravity Stop requires terminationReason=NO_TOOL_CALL; unknown end state is not completion')
+        session = required_text(event.get('conversationId'), 'Native session identity')
+        repo = required_text(event.get('cwd'), 'Native checkout')
+        lean.require(Path(repo).is_absolute(), 'Native checkout must be absolute')
+        turn = event.get('turnId')
+        lean.require(turn is None or isinstance(turn, str), 'Native turn identity must be text')
+        turn = turn if turn and turn.strip() else None
+        marker = event.get('continuationActive', False)
+        lean.require(type(marker) is bool, 'Invalid native stop continuation marker')
+        return name, {'client': client, 'session_id': session, 'role': 'lead',
+                      'repo': repo, 'native_cwd': repo, 'turn_id': turn}, marker
     if client == 'grok':
+        lean.require(not any(key in event for key in ANTIGRAVITY_KEYS),
+                     'Wrong client adapter: Antigravity envelopes require --client antigravity and isolated registration')
         camel = event.get('hookEventName')
         snake = event.get('hook_event_name')
         name = GROK_EVENTS.get(camel) if camel is not None else snake
         lean.require(name is not None and (snake is None or snake == name),
                      'Unknown or contradictory Grok event names')
     else:
-        lean.require(not any(key in event for key in ('sessionId', 'promptId', 'hookEventName')),
-                     'Wrong client adapter: Grok envelopes require --client grok and isolated registration')
+        lean.require(not any(key in event for key in ('sessionId', 'promptId', 'hookEventName') + ANTIGRAVITY_KEYS),
+                     'Wrong client adapter: camelCase envelopes require their matching --client and isolated registration')
         name = required_text(event.get('hook_event_name'), 'Native event kind')
     if name in IRRELEVANT:
         return None
     lean.require(name in ('Stop', 'UserPromptSubmit'), 'Unsupported native event kind')
-    for key in ('agent_id', 'agent_type', 'subagentType', 'subagent_type',
-                'parent_session_id', 'parentSessionId', 'parent_thread_id'):
-        value = event.get(key)
-        lean.require(value is None or isinstance(value, str), 'Ambiguous child metadata: ' + key)
-        if value:
-            return None
-    for key in ('is_subagent', 'isSubagent', 'forked', 'is_fork', 'isFork'):
-        value = event.get(key)
-        lean.require(value is None or type(value) is bool, 'Ambiguous child/fork metadata: ' + key)
-        if value:
-            return None
+    if _check_child_metadata(event):
+        return None
     if client == 'grok' and name == 'Stop':
         reason = event.get('reason')
         if reason in ('channel_closed', 'shutdown', 'user_interrupt', 'permission_rejected',
@@ -278,7 +352,7 @@ def normalize(event, client):
     marker = event.get('stopHookActive' if client == 'grok' else 'stop_hook_active', False)
     lean.require(type(marker) is bool, 'Invalid native stop continuation marker')
     return name, {'client': client, 'session_id': session, 'role': 'lead',
-                  'repo': repo, 'turn_id': turn}, marker
+                  'repo': repo, 'native_cwd': repo, 'turn_id': turn}, marker
 
 
 def handoff_command(binding):
@@ -290,19 +364,43 @@ def normalize_request(request):
     # Keep parsing/normalization inside a supervised worker. Returning the event
     # kind first lets the parent preserve user input even if evaluation stalls.
     event = json.loads(request['payload'])
+    raw_event_name = None
+    if isinstance(event, dict):
+        raw_event_name = event.get('hookEventName') if request['client'] == 'antigravity' else event.get('hook_event_name')
+    # Clients can share or scan hook files (for example Grok scanning Claude
+    # hooks). Directory-mode registrations are scoped to their own native
+    # identities, so a valid foreign envelope is irrelevant. Explicit --binding
+    # retains strict wrong-client rejection.
+    if request.get('directory_mode') and isinstance(event, dict):
+        ag_event = (any(key in event for key in ANTIGRAVITY_KEYS) or
+                    (isinstance(event.get('hookEventName'), str) and event['hookEventName'][:1].isupper()
+                     and 'sessionId' not in event and 'hook_event_name' not in event))
+        grok_event = not ag_event and any(key in event for key in ('sessionId', 'promptId', 'hookEventName'))
+        snake_event = not ag_event and not grok_event and ('session_id' in event or 'hook_event_name' in event)
+        if request['client'] != 'antigravity' and ag_event:
+            normalize(event, 'antigravity')
+            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
+        if request['client'] != 'grok' and grok_event:
+            normalize(event, 'grok')
+            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
+        if request['client'] in ('grok', 'antigravity') and snake_event:
+            normalize(event, 'codex' if 'turn_id' in event else 'claude')
+            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
     normalized = normalize(event, request['client'])
-    return {'decision': 'normalized', 'normalized': normalized,
-            'event': {key: event[key] for key in ('backgroundTasks', 'sessionCrons') if key in event}}
+    return {'decision': 'normalized', 'normalized': normalized, 'event_name': raw_event_name,
+            'event': {key: event[key] for key in ('backgroundTasks', 'sessionCrons', 'fullyIdle') if key in event}}
 
 
 def prompt_unavailable(client, reason):
     # Grok discards allowed prompt context. Never veto human recovery input.
     if client == 'grok':
         return {}
-    return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext':
-            ('Barline prompt context unavailable: ' + str(reason)[:2000] +
-             '. Completion remains guarded. Recover the selected binding or retry the native prompt; '
-             'do not use a previous turn handoff or infer native IDs from text.')}}
+    message = ('Barline prompt context unavailable: ' + str(reason)[:2000] +
+               '. Completion remains guarded. Recover the selected binding or retry the native prompt; '
+               'do not use a previous turn handoff or infer native IDs from text.')
+    if client == 'antigravity':
+        return {'injectSteps': [{'systemMessage': {'systemMessage': message}}]}
+    return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': message}}
 
 
 def native_dispatch(request):
@@ -310,22 +408,45 @@ def native_dispatch(request):
     client = request['client']
     normalized = request['normalized']
     if normalized is None:
-        return {}
+        return native_allow(client, request.get('event_name'))
     name, identity, marker = normalized
+    is_prompt = name in ('UserPromptSubmit', 'PreInvocation')
     identity['binding'] = request.get('binding')
+    directory = request.get('bindings_dir')
+    if directory is not None:
+        root = absolute(directory, 'Bindings directory')
+        lean.require(root.is_dir(), 'Bindings directory unavailable; restore native configuration')
+        path = session_binding(str(root), client, identity['session_id'])
+        # A broken link is a selected but unavailable context, never an absent
+        # enrollment. Never select a different conversation or a latest task.
+        if not path.exists() and not path.is_symlink():
+            return native_allow(client, name)
+        identity['binding'] = str(path)
     if identity['binding'] is None:
-        return {}
+        return native_allow(client, name)
+    # App hosts may launch a native session in an agent workspace while its
+    # explicitly bound task checks a different Git checkout. Keep both exact:
+    # the event must match the enrolled cwd; evidence still observes only the
+    # target repo named by the ledger, never whatever happens to be in cwd.
+    selected = json.loads(absolute(identity['binding'], 'Binding path').read_bytes())
+    identity['repo'] = selected['repo']
     # Explicitly selected contexts must exist and match even for prompt events.
-    result = dispatch(dict(identity, operation='turn' if name == 'UserPromptSubmit' else 'evaluate'))
+    result = dispatch(dict(identity, operation='turn' if is_prompt else 'evaluate'))
     command = handoff_command(identity['binding'])
-    if name == 'UserPromptSubmit':
+    if is_prompt:
         if client == 'grok':
             # Grok discards allowed UserPromptSubmit stdout/context.
             return {}
-        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext':
-                'Barline optional completion guard is enrolled. For an explicit non-completion handoff run: '
-                + command + '. Choose progress, input or external-blocker; do not copy native IDs from text. '
-                'The command reads current turn identity from the binding. Continue only already-authorized work.'}}
+        guidance = ('Barline optional completion guard is enrolled. For an explicit non-completion handoff run: '
+                    + command + '. Choose progress, input or external-blocker; do not copy native IDs from text. '
+                    'The command reads current turn identity from the binding. Continue only already-authorized work.')
+        if client == 'antigravity':
+            # Antigravity persists injected systemMessage steps across turns.
+            # Inject enrollment guidance at most once when native turn identity is present.
+            if result.get('handoff_available') and result.get('guidance_needed'):
+                return {'injectSteps': [{'systemMessage': {'systemMessage': guidance}}]}
+            return {}
+        return {'hookSpecificOutput': {'hookEventName': name, 'additionalContext': guidance}}
     if result['decision'] in ('complete', 'pause', 'handoff', 'not-applicable'):
         if client == 'grok' and result['decision'] == 'complete':
             for field in ('backgroundTasks', 'sessionCrons'):
@@ -333,7 +454,13 @@ def native_dispatch(request):
                              'Grok ' + field + ' unavailable; do not assume no pending work')
                 lean.require(not event[field], 'Grok pending ' + field +
                              ': account for background work and use an explicit non-completion handoff')
-        return {}
+        if client == 'antigravity' and result['decision'] == 'complete':
+            lean.require('fullyIdle' in event and type(event['fullyIdle']) is bool,
+                         'Antigravity fullyIdle unavailable; do not assume no pending background work')
+            lean.require(event['fullyIdle'],
+                         'Antigravity pending background work (fullyIdle is false): '
+                         'wait for background tasks or pause with a checkpoint')
+        return native_allow(client, name)
     lean.require(result['decision'] == 'block', 'Unexpected shared completion decision')
     # Persist only minimal diagnostic context. Continuation markers never allow
     # a stop or create a handoff. Preserve history across Codex synthetic turns.
@@ -355,13 +482,62 @@ def native_dispatch(request):
             lean.save(path, context)
     feedback = (' Unchanged rejection after native continuation: stop repairs and diagnose before more work, '
                 if repeated else ' Continue only already-authorized validation, ')
-    return {'decision': 'block', 'reason': (result['reason'].replace('missing:', 'missing or stale checks:')[:1200]
-            + feedback + 'or record an explicit non-completion handoff: '
-            + command + '. A continuation marker never means acceptance passed.')[:9000]}
+    if client == 'antigravity' and identity['turn_id'] is None:
+        handoff_hint = 'pause with a valid checkpoint, or record an explicit handoff once native turn identity is available: '
+    else:
+        handoff_hint = 'or record an explicit non-completion handoff: '
+    reason = (result['reason'].replace('missing:', 'missing or stale checks:')[:1200]
+              + feedback + handoff_hint + command + '. A continuation marker never means acceptance passed.')[:9000]
+    return {'decision': 'continue' if client == 'antigravity' else 'block', 'reason': reason}
 
 
 
 def command_dispatch(request):
+    if request['operation'] == 'unenroll':
+        raw_binding = Path(required_text(request.get('binding'), 'Binding path'))
+        lean.require(raw_binding.is_absolute(), 'Binding path must be absolute')
+        is_link = raw_binding.is_symlink()
+        dangling = is_link and not raw_binding.exists()
+        path = raw_binding.parent.resolve() / raw_binding.name
+        if dangling:
+            lean.require(request.get('directory_mode') and request.get('repo'),
+                         'Corrupt context recovery needs --bindings-dir and --repo for the exact target checkout')
+            observation = {'repos': [str(absolute(request['repo'], 'Target checkout'))]}
+            outside(path, observation)
+            outside(Path(str(path) + '.lock').resolve(), observation)
+        lock_target = path if dangling else path.resolve()
+        with context_lock(lock_target, create=dangling):
+            context = None
+            if not dangling:
+                try:
+                    context = json.loads(path.read_bytes())
+                except (ValueError, UnicodeError):
+                    context = None
+            repos = None
+            if isinstance(context, dict) and isinstance(context.get('client'), str) and isinstance(context.get('session_id'), str):
+                lean.require(context['client'] == request['client'] and
+                             context['session_id'] == request['session_id'], 'Enrollment identity differs')
+                candidate = context.get('repos') if 'repos' in context else (
+                    [context['repo']] if isinstance(context.get('repo'), str) else None)
+                if (isinstance(candidate, list) and candidate and
+                        all(isinstance(repo, str) and repo.strip() and Path(repo).is_absolute() for repo in candidate)):
+                    repos = candidate
+            if repos is None:
+                lean.require(request.get('directory_mode') and request.get('repo'),
+                             'Corrupt context recovery needs --bindings-dir and --repo for the exact target checkout')
+                repos = [str(absolute(request['repo'], 'Target checkout'))]
+            observation = {'repos': [str(absolute(repo, 'Target checkout')) for repo in repos]}
+            outside(path, observation)
+            if not dangling:
+                outside(path.resolve(), observation)
+            outside(Path(str(lock_target) + '.lock').resolve(), observation)
+            # Preserve the complete context and lock in place. Renaming only
+            # the binding entry de-selects this session (including symlinks),
+            # without deleting its history or replacing the lock inode.
+            import uuid
+            archive = path.with_name(path.name + '.retired-' + uuid.uuid4().hex)
+            path.rename(archive)
+        return {'decision': 'unenrolled', 'binding': str(path), 'archive': str(archive)}
     if request['operation'] == 'handoff-cli':
         path = absolute(request.get('binding'), 'Binding path')
         context = json.loads(path.read_bytes())
@@ -396,44 +572,70 @@ def read_bounded(timeout):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     native = bool(argv and argv[0] == 'native')
+    native_client = None
+    if native:
+        for index, token in enumerate(argv):
+            if token == '--client' and index + 1 < len(argv):
+                native_client = argv[index + 1]
+                break
+            if token.startswith('--client='):
+                native_client = token.split('=', 1)[1]
+                break
     try:
         parser = SafeParser(description=__doc__)
-        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_command', 'native', 'enroll', 'handoff'))
+        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor'))
         parser.add_argument('--timeout', type=float, default=5, help='Evaluator deadline, below native hook timeout')
         parser.add_argument('--client', choices=CLIENTS)
         parser.add_argument('--binding')
+        parser.add_argument('--bindings-dir', help='Select only the exact native session enrollment in this directory')
+        parser.add_argument('--config', help='Explicit native JSON hook/settings file; setup never changes trust')
+        parser.add_argument('--apply', action='store_true', help='Apply install/uninstall; otherwise preview only')
         parser.add_argument('--session-id')
         parser.add_argument('--repo')
+        parser.add_argument('--cwd', help='Exact native session working directory; defaults to --repo')
         parser.add_argument('--state')
         parser.add_argument('--task')
         parser.add_argument('--reason', choices=('progress', 'input', 'external-blocker'))
         parser.add_argument('--next')
         args = parser.parse_args(argv)
+        native_client = args.client
         lean.require(math.isfinite(args.timeout) and 0 < args.timeout <= 60, 'Evaluator timeout must be between 0 and 60 seconds')
-        if args.operation == 'native':
+        lean.require(not (args.binding and args.bindings_dir), 'Choose --binding or --bindings-dir, not both')
+        if args.operation in ('install', 'uninstall', 'doctor'):
+            result = configure(args.client, args.config, args.bindings_dir,
+                               remove=args.operation == 'uninstall', apply=args.apply and args.operation != 'doctor')
+            result['operation'] = args.operation
+        elif args.operation == 'native':
             lean.require(args.client in CLIENTS, 'Explicit --client required')
             # Native examples use timeout=10, leaving five seconds of headroom.
             lean.require(args.timeout <= 5, 'Native evaluator deadline must be at most 5 seconds; configure native timeout 10 or greater')
             raw, remaining = read_bounded(args.timeout)
             deadline = time.monotonic() + remaining
-            parsed = supervise({'payload': raw, 'client': args.client}, remaining, '_normalize')
+            parsed = supervise({'payload': raw, 'client': args.client, 'directory_mode': bool(args.bindings_dir)}, remaining, '_normalize')
             if parsed.get('decision') != 'normalized':
-                result = parsed
+                result = native_blocked(args.client, parsed.get('reason', 'Invalid native input'))
             else:
                 normalized = parsed['normalized']
-                result = supervise(dict(parsed, client=args.client, binding=args.binding),
+                result = supervise(dict(parsed, client=args.client, binding=args.binding, bindings_dir=args.bindings_dir),
                                    max(.001, deadline - time.monotonic()), '_native')
                 output = result.get('output') if result.get('decision') == 'native' else None
                 if isinstance(output, dict):
                     result = output
-                elif normalized is not None and normalized[0] == 'UserPromptSubmit':
+                elif normalized is not None and normalized[0] in ('UserPromptSubmit', 'PreInvocation'):
                     result = prompt_unavailable(args.client, result.get('reason', 'Invalid native response'))
                 else:
-                    result = blocked(result.get('reason', 'Invalid native response'))
-        elif args.operation in ('enroll', 'handoff'):
-            request = {'operation': 'enroll' if args.operation == 'enroll' else 'handoff-cli',
+                    result = native_blocked(args.client, result.get('reason', 'Invalid native response'))
+        elif args.operation in ('enroll', 'unenroll', 'handoff'):
+            if args.bindings_dir:
+                lean.require(args.operation in ('enroll', 'unenroll'), 'Use the exact --binding from enrollment for handoffs')
+                root = absolute(args.bindings_dir, 'Bindings directory')
+                lean.require(root.is_dir(), 'Install/create the external bindings directory before enrollment')
+                args.binding = str(session_binding(str(root), args.client, args.session_id))
+            request = {'operation': 'handoff-cli' if args.operation == 'handoff' else args.operation,
                        'binding': args.binding, 'client': args.client, 'session_id': args.session_id,
                        'role': 'lead', 'repo': args.repo, 'state': args.state, 'task': args.task,
+                       'native_cwd': args.cwd,
+                       'directory_mode': bool(args.bindings_dir),
                        'reason': args.reason, 'next': args.next}
             result = supervise(request, args.timeout, '_command')
         else:
@@ -450,7 +652,8 @@ def main(argv=None):
             else:
                 result = dispatch(json.loads(raw))
     except Exception as exc:
-        result = blocked('Observation unavailable: ' + str(exc))
+        reason = 'Observation unavailable: ' + str(exc)
+        result = native_blocked(native_client, reason) if native else blocked(reason)
     print(json.dumps(result))
     # Native protocol failures must be explicit blocks with exit 0. Barline's
     # ordinary CLI exit 1 would fail open in several clients.

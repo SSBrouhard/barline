@@ -415,9 +415,18 @@ class NativeProtocolTests(CompletionFixture):
     def event(self, client, event='Stop', **extra):
         payload = json.loads((ROOT / 'tests/fixtures/hooks' / (client + '-stop.json')).read_text())
         payload['cwd'] = str(self.repo)
-        payload['hook_event_name'] = event
-        if client == 'grok':
-            payload['hookEventName'] = ''.join(('_' + char.lower()) if char.isupper() else char for char in event).lstrip('_')
+        if client == 'antigravity':
+            payload['hookEventName'] = event
+            if event == 'PreInvocation':
+                payload.pop('terminationReason', None)
+                payload.pop('fullyIdle', None)
+                payload.pop('continuationActive', None)
+                payload.pop('executionNum', None)
+                payload['invocationNum'] = 0
+        else:
+            payload['hook_event_name'] = event
+            if client == 'grok':
+                payload['hookEventName'] = ''.join(('_' + char.lower()) if char.isupper() else char for char in event).lstrip('_')
         payload.update(extra)
         return payload
 
@@ -721,6 +730,92 @@ class NativeProtocolTests(CompletionFixture):
         result=self.native('codex',payload)
         self.assertNotIn('Unchanged rejection',result['reason'])
         self.assertEqual(result,self.native('codex',payload))
+
+    def test_antigravity_complete_continue_pause_and_nonapplicable(self):
+        self.binding = self.root / 'antigravity.json'
+        self.enroll(client='antigravity')
+        payload = self.event('antigravity')
+        self.assertEqual(self.native('antigravity', payload, binding=False), {'decision': ''})
+        before = self.preserved()
+        blocked = self.native('antigravity', payload)
+        self.assertEqual(blocked['decision'], 'continue', blocked)
+        self.assertIn('checkpoint', blocked['reason'])
+        self.assertEqual(blocked, self.native('antigravity', payload))
+        self.assertEqual(before, self.preserved())
+        self.accepted()
+        self.assertEqual(self.native('antigravity', payload), {'decision': ''})
+        (self.repo / 'source').write_text('edited after pass\n')
+        self.assertEqual(self.native('antigravity', payload)['decision'], 'continue')
+        self.accepted()
+        archive = self.root / 'ag-pause.tgz'
+        self.lean('checkpoint', '--task', 'one', '--output', archive, '--next', 'Resume later')
+        before = self.preserved()
+        self.assertEqual(self.native('antigravity', payload), {'decision': ''})
+        self.assertEqual(before, self.preserved())
+
+    def test_antigravity_fully_idle_termination_reason_and_irrelevant_events(self):
+        self.binding = self.root / 'antigravity.json'
+        self.enroll(client='antigravity')
+        for event in ('SessionStart', 'PreToolUse', 'PostToolUse', 'PostInvocation', 'SubagentStop'):
+            self.assertEqual(self.native('antigravity', self.event('antigravity', event)), {})
+        for child in ({'agent_id': 'child'}, {'isSubagent': True}):
+            self.assertEqual(self.native('antigravity', self.event('antigravity', **child)), {'decision': ''})
+        for reason in ('USER_CANCELED', 'ERROR', 'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS',
+                       'MAX_TOKEN_BUDGET_EXCEEDED', 'TERMINAL_STEP_TYPE', 'TERMINAL_CUSTOM_HOOK',
+                       'INJECTED_RESPONSE'):
+            self.assertEqual(self.native('antigravity', self.event('antigravity', terminationReason=reason)),
+                             {'decision': ''})
+        for bad_reason in ('UNKNOWN_REASON', '', None):
+            self.assertEqual(self.native('antigravity', self.event('antigravity', terminationReason=bad_reason))['decision'],
+                             'continue')
+        self.accepted()
+        for bad_idle in (False, None, 'true', 0):
+            self.assertEqual(self.native('antigravity', self.event('antigravity', fullyIdle=bad_idle))['decision'],
+                             'continue')
+        missing_idle = self.event('antigravity')
+        del missing_idle['fullyIdle']
+        self.assertEqual(self.native('antigravity', missing_idle)['decision'], 'continue')
+
+    def test_antigravity_pre_invocation_errors_continuation_and_wrong_client(self):
+        self.binding = self.root / 'antigravity.json'
+        self.enroll(client='antigravity')
+        # Healthy PreInvocation without native turnId does not spam injectSteps.
+        self.assertEqual(self.native('antigravity', self.event('antigravity', 'PreInvocation')), {})
+        # Optional turnId enables handoffs, injects only on turn change, and mid-turn invocationNum>0 preserves handoff.
+        prompt_t1 = self.event('antigravity', 'PreInvocation', turnId='ag-turn-1')
+        first_prompt = self.native('antigravity', prompt_t1)
+        self.assertIn('handoff', first_prompt['injectSteps'][0]['systemMessage']['systemMessage'])
+        self.assertNotIn('terminationBehavior', first_prompt)
+        self.assertEqual(self.native('antigravity', prompt_t1), {})
+        self.assertEqual(self.hook('handoff', client='antigravity', reason='input', next='Ask owner')['decision'],
+                         'handoff-recorded')
+        self.assertEqual(self.native('antigravity', self.event('antigravity', 'PreInvocation', invocationNum=1, turnId='ag-turn-2')),
+                         {})
+        self.assertEqual(self.native('antigravity', self.event('antigravity', turnId='ag-turn-1')), {'decision': ''})
+        # Next turn clears prior handoff without repeating identical persistent guidance.
+        self.assertEqual(self.native('antigravity', self.event('antigravity', 'PreInvocation', turnId='ag-turn-2')), {})
+        first_block = self.native('antigravity', self.event('antigravity', turnId='ag-turn-2'))
+        self.assertEqual(first_block['decision'], 'continue')
+        self.assertNotIn('Unchanged rejection', first_block['reason'])
+        continued = self.native('antigravity', self.event('antigravity', turnId='ag-turn-2', continuationActive=True))
+        self.assertEqual(continued['decision'], 'continue')
+        self.assertIn('Unchanged rejection', continued['reason'])
+        # Broken binding permits PreInvocation with diagnostic systemMessage, while Stop stays fail-closed.
+        original = self.binding.read_bytes()
+        self.binding.write_text('{')
+        try:
+            prompt_err = self.native('antigravity', self.event('antigravity', 'PreInvocation'))
+            self.assertNotIn('terminationBehavior', prompt_err)
+            self.assertIn('Completion remains guarded',
+                          prompt_err['injectSteps'][0]['systemMessage']['systemMessage'])
+            self.assertEqual(self.native('antigravity', self.event('antigravity'))['decision'], 'continue')
+        finally:
+            self.binding.write_bytes(original)
+        # Malformed payloads and cross-client envelopes fail closed with decision=continue for antigravity.
+        for bad in ('{', '[]', '{}', self.event('claude'), self.event('codex'), self.event('grok')):
+            self.assertEqual(self.native('antigravity', bad)['decision'], 'continue')
+        for other in ('claude', 'codex', 'grok'):
+            self.assertEqual(self.native(other, self.event('antigravity'))['decision'], 'block')
 
 
 if __name__ == '__main__':

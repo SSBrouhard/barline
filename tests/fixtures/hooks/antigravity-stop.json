@@ -1,0 +1,10 @@
+{
+  "hookEventName": "Stop",
+  "conversationId": "session-one",
+  "cwd": "$REPO",
+  "executionNum": 0,
+  "terminationReason": "NO_TOOL_CALL",
+  "error": "",
+  "fullyIdle": true,
+  "continuationActive": false
+}
