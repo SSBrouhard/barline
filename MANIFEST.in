@@ -1,6 +1,6 @@
 include LICENSE README.md AGENT.md AGENTS.md PRINCIPLES.md contract.example.json
 include lean.py recover.py hooks/stop.py
-recursive-include barline *.py
+recursive-include barline *.py *.md
 recursive-include docs *.md
 recursive-include examples *.json *.md
 recursive-include hooks/examples *.json

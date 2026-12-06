@@ -21,7 +21,22 @@ import time
 
 
 class Denied(Exception):
-    pass
+    def __init__(self, message, faults=()):
+        super().__init__(message)
+        self.faults = list(faults)
+
+
+RIGOR_ORDER = ("quick", "standard", "reviewed")
+DELIVERABLES = ("change", "operation")
+
+
+def rigor(c):
+    # Defaults are read, never written, so stored contracts stay byte-identical.
+    return c.get("rigor", "standard")
+
+
+def deliverable(c):
+    return c.get("deliverable", "change")
 
 
 class CheckpointPublished(Denied):
@@ -122,29 +137,142 @@ def admit(task):
     require(task["failed_hypotheses"] < 2, "Two failed repair hypotheses; diagnosis checkpoint required")
 
 
+def safe_relative(path):
+    # Path(".").parts is empty, so an empty parts tuple means the whole tree.
+    if not isinstance(path, str) or not path.strip() or path.startswith("-"):
+        return False
+    parts = Path(path).parts
+    return bool(parts) and not Path(path).is_absolute() and ".." not in parts and ".git" not in parts
+
+
 def contract(c):
+    # Collect every fault so one refusal names all of them instead of looping fix-retry.
+    require(isinstance(c, dict), "Contract must be a JSON object")
+    faults = []
+    def need(condition, message):
+        if not condition:
+            faults.append(message)
+        return bool(condition)
     for field in ("goal", "owner_request", "mode", "checks", "required_external",
                   "must_happen", "must_never", "non_goals", "policy_sources"):
-        require(field in c, f"Contract missing {field}")
-    require(c["goal"] and c["owner_request"] and c["policy_sources"], "Goal, request and policy source required")
-    require(c["mode"] in ("local", "pr"), "Mode must be local or pr")
-    require(isinstance(c["checks"], dict) and c["checks"], "At least one real check required")
-    for name, check in c["checks"].items():
-        require(name.replace("-", "").replace("_", "").isalnum(), "Unsafe check name")
-        require(isinstance(check.get("argv"), list) and check["argv"] and
-                all(isinstance(a, str) for a in check["argv"]), "Check needs argv, no shell string")
-        timeout = check.get("timeout_seconds")
-        require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
-                "Check timeout must be a positive finite number")
-        require(type(check.get("expected_exit", 0)) is int, "Expected exit must be integer")
-    require(isinstance(c["required_external"], list), "External requirements must be a list")
-    if c["mode"] == "pr":
-        require({"repo-ci", "final-adversarial-review"} <= set(c["required_external"]),
-                "PR mode requires repository CI and final adversarial review")
+        need(field in c, f"Contract missing {field}")
+    present = [c[f] for f in ("goal", "owner_request", "policy_sources") if f in c]
+    need(all(present), "Goal, request and policy source required")
+    if "mode" in c:
+        need(c["mode"] in ("local", "pr"), "Mode must be local or pr")
+    if "rigor" in c:
+        need(c["rigor"] in RIGOR_ORDER, "Rigor must be quick, standard or reviewed")
+    if "deliverable" in c:
+        need(c["deliverable"] in DELIVERABLES, "Deliverable must be change or operation")
+    checks = c.get("checks")
+    if "checks" in c and need(isinstance(checks, dict) and checks, "At least one real check required"):
+        for name, check in checks.items():
+            need(name.replace("-", "").replace("_", "").isalnum(), "Unsafe check name")
+            if not need(isinstance(check, dict), f"Check {name} must be an object"):
+                continue
+            need(isinstance(check.get("argv"), list) and check["argv"] and
+                 all(isinstance(a, str) for a in check["argv"]), "Check needs argv, no shell string")
+            timeout = check.get("timeout_seconds")
+            need(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
+                 "Check timeout must be a positive finite number")
+            need(type(check.get("expected_exit", 0)) is int, "Expected exit must be integer")
+            if "repeat" in check:
+                need(type(check["repeat"]) is int and 1 <= check["repeat"] <= 100,
+                     f"Check {name}: repeat must be an integer from 1 to 100")
+            if "fail_first" in check:
+                proof = check["fail_first"]
+                need(isinstance(proof, dict) and isinstance(proof.get("base"), str) and
+                     proof["base"].strip() and not proof["base"].startswith("-") and
+                     isinstance(proof.get("paths"), list) and proof["paths"] and
+                     all(safe_relative(p) for p in proof["paths"]),
+                     f"Check {name}: fail_first needs a base revision and relative test paths inside the repository")
+    external = c.get("required_external")
+    if "required_external" in c and need(isinstance(external, list) and all(isinstance(k, str) for k in external),
+                                         "External requirements must be a list of names"):
+        if c.get("mode") == "pr":
+            need({"repo-ci", "final-adversarial-review"} <= set(external),
+                 "PR mode requires repository CI and final adversarial review")
+        if c.get("rigor") == "reviewed":
+            # In PR mode the required final adversarial review is that independent review.
+            need("independent-review" in external or
+                 c.get("mode") == "pr" and "final-adversarial-review" in external,
+                 "Reviewed rigor requires independent-review in required_external")
+        if c.get("deliverable") == "operation":
+            need("operation-readback" in external,
+                 "Operation deliverable requires operation-readback in required_external")
+    if faults:
+        raise Denied("; ".join(faults), faults)
     return c
 
 
-def gate(t, now=None):
+def failures_on(t, name, fingerprint):
+    # Failures before the latest diagnosis stay in history but no longer count toward spin.
+    return sum(1 for e in t["evidence"][t.get("spin_floor", 0):]
+               if e["check"] == name and e["fingerprint"] == fingerprint and e["status"] == "FAIL")
+
+
+def holds_for(t, task_id, now, latest, missing, external):
+    """Typed view of every blocker. Fixed holds clear only when the fact changes; soft holds
+    clear only through the existing owner paths (start --follows, checkpoint plus diagnose)."""
+    def hold(code, kind, message, step):
+        return {"code": code, "kind": kind, "message": message, "next": step}
+    run = f"run --task {task_id} --check "
+    def spin(name):
+        return hold("spin", "soft", f"Check {name} failed twice on this exact tree",
+                    f"Change the tree before rerunning, or checkpoint --task {task_id} "
+                    f"--output PATH --next NOTE, then diagnose --task {task_id} --new-evidence NEW")
+    # A check missing here may still be refused by run when this tree already failed it twice.
+    holds = [spin(name) if failures_on(t, name, now["fingerprint"]) >= 2 else
+             hold("check-missing", "fixed", f"Check {name} has no attempt on this tree", run + name)
+             for name in missing]
+    for name, e in latest.items():
+        if e["status"] == "FAIL":
+            holds.append(hold("check-failed", "fixed", f"Check {name} failed on this tree",
+                              "Fix the cause, then " + run + name))
+            if failures_on(t, name, now["fingerprint"]) >= 2:
+                holds.append(spin(name))
+        elif e["status"] == "BLOCKED":
+            holds.append(hold("check-blocked", "fixed", f"Check {name} did not complete",
+                              "Verify and clean up its owned process, then " + run + name))
+        elif e["status"] == "INCONCLUSIVE":
+            holds.append(hold("check-inconclusive", "fixed", f"Check {name} changed the source while running",
+                              "Inspect the changes, then " + run + name))
+    for kind in external:
+        receipts = [r for r in t["external"] if r["kind"] == kind and r["head"] == now["head"] and
+                    r.get("fingerprint") == now["fingerprint"]]
+        if (kind == "repo-ci" and now["dirty"] and receipts and receipts[-1]["result"] == "PASS" and
+                receipts[-1].get("verified_by")):
+            holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree",
+                              "Commit or clean the tree, rerun CI, then record a new receipt"))
+        elif receipts and receipts[-1]["result"] == "FAIL":
+            holds.append(hold("external-failed", "fixed", f"External requirement {kind} failed on this head",
+                              f"Fix the cause, then record a new {kind} receipt"))
+        else:
+            holds.append(hold("external-missing", "fixed",
+                              f"External requirement {kind} has no verified PASS on this exact tree",
+                              f"receipt --task {task_id} --kind {kind} --reference URL --head {now['head']} "
+                              "--result PASS --verified-by SOURCE, after actually consulting that source"))
+    if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
+        holds.append(hold("scope-unassessed", "fixed", "Lead must assess the frozen acceptance bar on this exact tree",
+                          f"assess --task {task_id} --outcome met --evidence EVIDENCE"))
+    if t.get("contract_conflicts"):
+        holds.append(hold("contract-conflict", "soft", "Declared contract conflict",
+                          f"start --task NEW --follows {task_id} --repo REPO --contract NEW.json, "
+                          "with the owner's authorization in owner_request"))
+    if t.get("superseded_by"):
+        holds.append(hold("superseded", "soft", "Contract superseded by task " + t["superseded_by"],
+                          "Continue in task " + t["superseded_by"]))
+    if t["work_state"] == "PAUSED":
+        holds.append(hold("paused", "fixed", "Task is paused",
+                          f"durable --task {task_id} --location RECEIPT, then resume --task {task_id} --expect FINGERPRINT"))
+    if t["failed_hypotheses"] >= 2:
+        holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses",
+                          f"checkpoint --task {task_id} --output PATH --next NOTE, "
+                          f"then diagnose --task {task_id} --new-evidence NEW"))
+    return holds
+
+
+def gate(t, now=None, task_id="TASK"):
     now = snapshot(t["repo"]) if now is None else now
     # A newer attempt supersedes the old one even if its source no longer matches.
     attempts = {e["check"]: e for e in t["evidence"]}
@@ -178,6 +306,8 @@ def gate(t, now=None):
     return {"validation": status, "scope": t["scope_outcome"], "work_state": t["work_state"],
             "head": now["head"], "fingerprint": now["fingerprint"], "missing": missing,
             "failed": failed, "blocked": blocked, "inconclusive": inconclusive, "reasons": reasons,
+            "holds": holds_for(t, task_id, now, latest, missing, external),
+            "passing": [name for name, e in latest.items() if e["status"] == "PASS"],
             "follows": t.get("follows"), "superseded_by": t.get("superseded_by"),
             "contract_conflicts": t.get("contract_conflicts", []),
             "external_receipts": t["external"],
@@ -237,7 +367,7 @@ def observe(state, task, repo=None):
     """No-write observation. Call in a deadline-supervised process for hook use."""
     with observation_task(state, task, repo) as (path, raw, t, target, repos):
         before = snapshot(target, readonly=True)
-        result = gate(t, now=before)
+        result = gate(t, now=before, task_id=task)
         pause_valid = False
         if t["work_state"] == "PAUSED":
             cp = t.get("checkpoint", {})
@@ -259,21 +389,83 @@ def observe(state, task, repo=None):
         return result
 
 
-def execute(s, t, name, state_path):
+def launch(argv, cwd, out, timeout, e, s, state_path):
+    """Run one owned process group; returns (exit code, interruption detail)."""
+    p = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        e["process_group"] = p.pid
+        save(state_path, s)
+        return p.wait(timeout=timeout), ""
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        return None, "Timed out or interrupted; owned process group terminated"
+    except OSError:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        raise
+
+
+@contextlib.contextmanager
+def base_tree(repo, proof, destination):
+    """Disposable detached worktree at the base with the current tree's test paths copied in."""
+    repo = Path(repo)
+    probe = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                            "--end-of-options", proof["base"] + "^{commit}"], capture_output=True)
+    require(probe.returncode == 0, f"Fail-first base revision not found: {proof['base']}")
+    commit = probe.stdout.decode().strip()
+    git(repo, "worktree", "add", "--detach", "--quiet", str(destination), commit)
+    try:
+        root = destination.resolve()
+        for relative in proof["paths"]:
+            source, target = repo / relative, destination / relative
+            require(source.exists() or source.is_symlink(), f"Fail-first path missing from current tree: {relative}")
+            require(source.resolve().is_relative_to(repo.resolve()),
+                    f"Fail-first path resolves outside the repository: {relative}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            require(target.parent.resolve().is_relative_to(root), f"Fail-first path escapes the base tree: {relative}")
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            if source.is_dir() and not source.is_symlink():
+                shutil.copytree(source, target, symlinks=True)
+            else:
+                shutil.copy2(source, target, follow_symlinks=False)
+        yield destination
+    finally:
+        removed = subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(destination)],
+                                 capture_output=True)
+        if removed.returncode:
+            shutil.rmtree(destination, ignore_errors=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True)
+
+
+def execute(s, t, name, state_path, task_id="TASK"):
     admit(t)
     require(name in t["contract"]["checks"], "Command is outside frozen contract")
     c = t["contract"]["checks"][name]
     timeout = c["timeout_seconds"]
+    expected = c.get("expected_exit", 0)
     before = snapshot(t["repo"])
+    # Counted per tree, not consecutively, so returning to an earlier tree cannot reset it.
+    require(failures_on(t, name, before["fingerprint"]) < 2,
+            f"Spin: check {name} already failed twice on this exact tree. Change the tree before rerunning, "
+            f"or checkpoint --task {task_id} and diagnose with new causal evidence")
     rid = f"check-{len(s['events'])}"
     logs = state_path.parent / (state_path.stem + "-logs")
     logs.mkdir(exist_ok=True)
     log = logs / (rid + ".log")
     e = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
-         "expected_exit": c.get("expected_exit", 0), "fingerprint": before["fingerprint"],
+         "expected_exit": expected, "fingerprint": before["fingerprint"],
          "head": before["head"], "log": str(log),
          "detail": "Check started without a recorded completion; verify owned process before rerunning",
          "environment": {"python": sys.version.split()[0], "platform": sys.platform}, "time": time.time()}
+    proof = c.get("fail_first")
+    repeat = c.get("repeat", 1)
+    runs = [] if proof or "repeat" in c else None
+    if runs is not None:
+        e["runs"] = runs
     t["evidence"].append(e)
     s["events"].append({"event": "check-start", "id": rid, "check": name})
     # Persist uncertainty before launch so a killed lead cannot expose an older PASS.
@@ -281,21 +473,31 @@ def execute(s, t, name, state_path):
     rc, status, detail = None, "BLOCKED", ""
     try:
         with log.open("wb") as out:
-            p = subprocess.Popen(c["argv"], cwd=t["repo"], stdout=out, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
-            try:
-                e["process_group"] = p.pid
-                save(state_path, s)
-                rc = p.wait(timeout=timeout)
-                status = "PASS" if rc == c.get("expected_exit", 0) else "FAIL"
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
-                detail = "Timed out or interrupted; owned process group terminated"
-            except OSError:
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
-                raise
+            if proof:
+                out.write(f"== fail-first on {proof['base']} ==\n".encode())
+                out.flush()
+                try:
+                    with base_tree(t["repo"], proof, logs / (rid + "-base")) as tree:
+                        rc, detail = launch(c["argv"], tree, out, timeout, e, s, state_path)
+                except Denied as exc:
+                    detail = str(exc)
+                else:
+                    runs.append({"phase": "fail-first", "exit_code": rc})
+                    if not detail and rc == expected:
+                        status, detail = "FAIL", (f"Check never failed: it passed on base {proof['base']} "
+                                                  "with the test paths copied in, so it cannot reject the old code")
+            if not detail:
+                for index in range(repeat):
+                    if runs is not None:
+                        out.write(f"== run {index + 1} of {repeat} ==\n".encode())
+                        out.flush()
+                    rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
+                    if runs is not None and not detail:
+                        runs.append({"phase": "repeat", "exit_code": rc})
+                    if detail or rc != expected:
+                        break
+                if not detail:
+                    status = "PASS" if rc == expected else "FAIL"
     except OSError as exc:
         detail = str(exc)
     finally:
@@ -437,6 +639,40 @@ def checkpoint(s, t, output, note):
     return {"archive": str(output), "sha256": digest, "durability": "unconfirmed", "work_state": "PAUSED"}
 
 
+SELECTORS = ("roles", "rigor", "deliverable", "mode")
+
+
+def guidance_sections():
+    """Packaged guidance: each file opens with selector lines, a blank line, then Markdown."""
+    from importlib import resources
+    folder = resources.files("barline").joinpath("guidance")
+    for item in sorted(folder.iterdir(), key=lambda entry: entry.name):
+        if not item.name.endswith(".md"):
+            continue
+        head, _, body = item.read_text(encoding="utf-8").partition("\n\n")
+        tags = {}
+        for line in head.splitlines():
+            key, _, value = line.partition(":")
+            tags[key.strip()] = {v.strip() for v in value.split(",") if v.strip()}
+        require(set(tags) == set(SELECTORS) and all(tags.values()),
+                f"Guidance {item.name} needs roles, rigor, deliverable and mode lines")
+        yield item.name, tags, body.strip()
+
+
+def brief(state, task, role):
+    """Read-only: the guidance that matches one task's contract and one role."""
+    with observation_task(state, task) as (path, raw, t, target, repos):
+        c = t["contract"]
+        wanted = {"roles": role, "rigor": rigor(c), "deliverable": deliverable(c), "mode": c["mode"]}
+        sections = [body for name, tags, body in guidance_sections()
+                    if all("any" in tags[k] or wanted[k] in tags[k] for k in SELECTORS)]
+        require(path.read_bytes() == raw, "Ledger changed while reading; retry")
+    header = (f"# Barline brief: task {task}, role {role}\n\n"
+              f"Rigor {wanted['rigor']}, deliverable {wanted['deliverable']}, mode {wanted['mode']}. "
+              f"Goal: {c['goal']}\n")
+    return "\n\n".join([header.rstrip()] + sections) + "\n"
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--state", required=True, type=Path, help="One lead-owned session ledger OUTSIDE target repositories")
@@ -470,6 +706,9 @@ def parser():
             x.add_argument("--head", required=True)
             x.add_argument("--result", choices=("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE"), required=True)
             x.add_argument("--verified-by", help="Named verification source actually consulted by the lead; do not infer from a claim")
+    guidance = sp.add_parser("brief", help="Read-only guidance for one task and role, for any host to pass on")
+    guidance.add_argument("--task", required=True)
+    guidance.add_argument("--role", choices=("lead", "child", "reviewer"), required=True)
     diagnose = sp.add_parser("diagnose")
     diagnose.add_argument("--task", required=True)
     diagnose.add_argument("--new-evidence", required=True)
@@ -485,6 +724,13 @@ def main(argv=None):
         result = supervise({"operation": "observe", "state": str(a.state), "task": a.task}, a.timeout)
         print(json.dumps(result, indent=2))
         return 2 if result.get("decision") == "block" else 0
+    if a.command == "brief":
+        try:
+            print(brief(a.state, a.task, a.role), end="")
+            return 0
+        except (Denied, OSError, ValueError, KeyError, TypeError) as exc:
+            print(json.dumps({"status": "BLOCKED", "reason": str(exc)}), file=sys.stderr)
+            return 2
     try:
         with locked(a.state) as path:
             if a.command == "init":
@@ -511,6 +757,10 @@ def main(argv=None):
                                 "Reference the actual follow-up authorization in owner_request")
                         require(preceding["contract"]["mode"] != "pr" or c["mode"] == "pr",
                                 "Follow-up cannot downgrade PR obligations")
+                        require(RIGOR_ORDER.index(rigor(c)) >= RIGOR_ORDER.index(rigor(preceding["contract"])),
+                                "Follow-up cannot lower rigor")
+                        require(deliverable(preceding["contract"]) != "operation" or deliverable(c) == "operation",
+                                "Follow-up must keep the operation deliverable and its readback")
                         require(set(preceding["contract"]["required_external"]) <= set(c["required_external"]),
                                 "Follow-up must retain required external obligations")
                     snap = snapshot(repo)
@@ -528,13 +778,14 @@ def main(argv=None):
                     require(a.new_evidence.strip() and a.new_evidence not in t.get("diagnoses", []), "New causal evidence required")
                     t.setdefault("diagnoses", []).append(a.new_evidence)
                     t["failed_hypotheses"] = 0
+                    t["spin_floor"] = len(t["evidence"])
                     result = {"new_evidence": a.new_evidence, "history": t["hypotheses"],
                               "assurance": "Lead-recorded evidence, not automatically verified"}
                 else:
                     t = s["tasks"][a.task]
                     if a.command in ("status", "gate"):
-                        result = gate(t)
-                    elif a.command == "run": result = execute(s, t, a.check, path)
+                        result = gate(t, task_id=a.task)
+                    elif a.command == "run": result = execute(s, t, a.check, path, task_id=a.task)
                     elif a.command == "assess":
                         require(a.evidence.strip(), "Acceptance or conflict evidence required")
                         if a.outcome == "met":
@@ -545,7 +796,7 @@ def main(argv=None):
                         else:
                             t.update(scope_outcome=a.outcome, scope_evidence=a.evidence,
                                      scope_fingerprint=snapshot(t["repo"])["fingerprint"])
-                        result = gate(t)
+                        result = gate(t, task_id=a.task)
                     elif a.command == "hypothesis":
                         require(a.description not in [h["description"] for h in t["hypotheses"]], "Hypothesis already recorded")
                         t["hypotheses"].append({"description": a.description, "result": a.result})
@@ -579,7 +830,7 @@ def main(argv=None):
                         t["external"].append({"kind": a.kind, "reference": a.reference, "head": a.head,
                                               "fingerprint": snap["fingerprint"], "verified_by": a.verified_by,
                                               "result": a.result, "assurance": "Lead-recorded external verification; CLI does not fetch or authenticate source"})
-                        result = gate(t)
+                        result = gate(t, task_id=a.task)
             s["events"].append({"event": a.command, "time": time.time()})
             try:
                 save(path, s)
@@ -593,6 +844,8 @@ def main(argv=None):
             return 0
     except (Denied, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         error = {"status": "BLOCKED", "reason": str(exc)}
+        if getattr(exc, "faults", None):
+            error["faults"] = exc.faults
         if isinstance(exc, CheckpointPublished):
             error.update(archive=exc.archive, sha256=exc.sha256, ledger_publication="unconfirmed")
         print(json.dumps(error), file=sys.stderr)

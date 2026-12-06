@@ -2,6 +2,8 @@
   "goal": "Replace this with the user's concrete outcome in one sentence.",
   "owner_request": "Reference the current user request; this field records authorization, it does not grant it.",
   "mode": "local",
+  "rigor": "standard",
+  "deliverable": "change",
   "non_goals": ["Unrelated improvements", "Publishing, merging or deploying without task authority"],
   "must_happen": ["Replace with observable acceptance behavior"],
   "must_never": ["Weaken existing repository checks or silently expand scope"],

@@ -1,0 +1,364 @@
+"""Rigor levels, typed holds, proof options, spin refusal and briefs.
+
+Intent source: docs/reference.md, "Rigor, holds and proof", and review findings on that change.
+"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "lean.py"
+
+
+class RigorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "test@example.invalid"],
+                     ["config", "user.name", "Rigor test"]):
+            self.git(*args)
+        (self.repo / "source.txt").write_text("original\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        self.state = self.root / "session.json"
+        self.call("init")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], stderr=subprocess.DEVNULL)
+
+    def call(self, *args, code=0, raw=False):
+        p = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(self.state), *map(str, args)],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        return p.stdout if raw else json.loads(p.stdout or p.stderr)
+
+    def contract(self, script="print('ok')", **extra):
+        c = {"goal": "Check fixture behavior", "owner_request": "test fixture", "mode": "local",
+             "checks": {"test": {"argv": [sys.executable, "-c", script], "timeout_seconds": 10}},
+             "required_external": [], "must_happen": ["check passes"], "must_never": ["bypass checks"],
+             "non_goals": ["publish"], "policy_sources": ["fixture instructions"]}
+        c.update(extra)
+        return c
+
+    def start(self, c, task="one", code=0, follows=None):
+        path = self.root / f"{task}.json"
+        path.write_text(json.dumps(c))
+        args = ["start", "--task", task, "--repo", self.repo, "--contract", path]
+        if follows:
+            args += ["--follows", follows]
+        return self.call(*args, code=code)
+
+    def run_check(self, task="one", code=0):
+        return self.call("run", "--task", task, "--check", "test", code=code)
+
+    def stored_contract(self, task="one"):
+        return json.loads(self.state.read_text())["tasks"][task]["contract"]
+
+    # R1: absent fields keep today's behavior and stored bytes.
+    def test_contract_without_new_fields_is_unchanged(self):
+        c = self.contract()
+        self.start(c)
+        self.assertEqual(self.stored_contract(), c)
+        self.run_check()
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "accepted")
+        gate = self.call("gate", "--task", "one")
+        self.assertEqual(gate["validation"], "PASS")
+        self.assertEqual(gate["holds"], [])
+
+    # R2, R4: every contract fault in one refusal.
+    def test_contract_reports_every_fault_at_once(self):
+        c = self.contract(rigor="careful-ish", deliverable="answer")
+        del c["goal"]
+        error = self.start(c, code=2)
+        self.assertIn("Contract missing goal", error["faults"])
+        self.assertIn("Rigor must be quick, standard or reviewed", error["faults"])
+        self.assertIn("Deliverable must be change or operation", error["faults"])
+        self.assertEqual(len(error["faults"]), 3)
+
+    def test_reviewed_rigor_requires_independent_review(self):
+        error = self.start(self.contract(rigor="reviewed"), code=2)
+        self.assertEqual(error["faults"], ["Reviewed rigor requires independent-review in required_external"])
+        self.start(self.contract(rigor="reviewed", required_external=["independent-review"]))
+
+    def test_operation_needs_verified_readback_on_current_head(self):
+        error = self.start(self.contract(deliverable="operation"), code=2)
+        self.assertEqual(error["faults"], ["Operation deliverable requires operation-readback in required_external"])
+        self.start(self.contract(deliverable="operation", required_external=["operation-readback"]))
+        self.run_check()
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "accepted")
+        gate = self.call("gate", "--task", "one", code=1)
+        self.assertEqual(gate["validation"], "BLOCKED")
+        self.assertEqual([h["code"] for h in gate["holds"]], ["external-missing"])
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        gate = self.call("receipt", "--task", "one", "--kind", "operation-readback", "--reference",
+                         "https://example.invalid/status", "--head", head, "--result", "PASS",
+                         "--verified-by", "status page read back")
+        self.assertEqual(gate["validation"], "PASS")
+
+    # R3: follow-ups keep rigor and operation obligations.
+    def test_follow_up_cannot_lower_rigor_or_drop_operation(self):
+        self.start(self.contract(rigor="reviewed", deliverable="operation",
+                                 required_external=["independent-review", "operation-readback"]))
+        lowered = self.contract(owner_request="follow-up", required_external=["operation-readback"],
+                                deliverable="operation")
+        self.assertIn("lower rigor", self.start(lowered, task="two", follows="one", code=2)["reason"])
+        dropped = self.contract(owner_request="follow-up", rigor="reviewed",
+                                required_external=["independent-review", "operation-readback"])
+        self.assertIn("operation", self.start(dropped, task="two", follows="one", code=2)["reason"])
+        kept = self.contract(owner_request="follow-up", rigor="reviewed", deliverable="operation",
+                             required_external=["independent-review", "operation-readback"])
+        self.start(kept, task="two", follows="one")
+
+    def test_follow_up_may_raise_rigor(self):
+        self.start(self.contract(rigor="quick"))
+        self.start(self.contract(owner_request="follow-up", rigor="standard"), task="two", follows="one")
+
+    # R5: typed holds with next commands, reasons kept.
+    def test_gate_lists_every_hold_with_next_command(self):
+        self.start(self.contract(required_external=["independent-review"], rigor="reviewed"))
+        gate = self.call("gate", "--task", "one", code=1)
+        holds = {h["code"]: h for h in gate["holds"]}
+        self.assertEqual(set(holds), {"check-missing", "external-missing", "scope-unassessed"})
+        self.assertTrue(all(h["kind"] == "fixed" for h in holds.values()))
+        self.assertEqual(holds["check-missing"]["next"], "run --task one --check test")
+        self.assertIn("receipt --task one --kind independent-review", holds["external-missing"]["next"])
+        self.assertIn("assess --task one --outcome met", holds["scope-unassessed"]["next"])
+        self.assertEqual(gate["passing"], [])
+        self.assertTrue(gate["reasons"])
+
+    def test_passing_lists_checks_that_pass_on_this_tree(self):
+        self.start(self.contract())
+        self.run_check()
+        gate = self.call("gate", "--task", "one", code=1)
+        self.assertEqual(gate["passing"], ["test"])
+        self.assertEqual([h["code"] for h in gate["holds"]], ["scope-unassessed"])
+
+    def test_conflict_is_a_soft_hold_pointing_to_a_successor(self):
+        self.start(self.contract())
+        self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
+        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "contract-conflict"][0]
+        self.assertEqual(hold["kind"], "soft")
+        self.assertIn("start --task NEW --follows one", hold["next"])
+
+    def test_two_failed_hypotheses_are_a_soft_hold(self):
+        self.start(self.contract())
+        for n in ("first cause", "second cause"):
+            self.call("hypothesis", "--task", "one", "--description", n, "--result", "failed")
+        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "hypotheses-exhausted"][0]
+        self.assertEqual(hold["kind"], "soft")
+        self.assertIn("diagnose --task one", hold["next"])
+
+    # R7: repeat runs, stop at first failure.
+    def test_repeat_records_every_pass(self):
+        c = self.contract()
+        c["checks"]["test"]["repeat"] = 3
+        self.start(c)
+        e = self.run_check()
+        self.assertEqual(e["status"], "PASS")
+        self.assertEqual([r["phase"] for r in e["runs"]], ["repeat"] * 3)
+
+    def test_repeat_stops_at_first_failure(self):
+        counter = self.root / "count"
+        script = (f"import pathlib,sys; p=pathlib.Path({str(counter)!r}); n=int(p.read_text()) if p.exists() else 0; "
+                  "p.write_text(str(n+1)); sys.exit(1 if n == 1 else 0)")
+        c = self.contract(script)
+        c["checks"]["test"]["repeat"] = 3
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "FAIL")
+        self.assertEqual([r["exit_code"] for r in e["runs"]], [0, 1])
+        self.assertEqual(counter.read_text(), "2")
+
+    def test_repeat_must_be_bounded_integer(self):
+        c = self.contract()
+        c["checks"]["test"]["repeat"] = 0
+        self.assertEqual(self.start(c, code=2)["faults"], ["Check test: repeat must be an integer from 1 to 100"])
+
+    # R8: fail-first against a base revision with the new test copied in.
+    def fail_first_fixture(self, guarded):
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        (self.repo / "feature.py").write_text(f"VALUE = {guarded}\n")
+        tests = self.repo / "checks"
+        tests.mkdir()
+        (tests / "check_feature.py").write_text(
+            "import sys\nsys.path.insert(0, '.')\ntry:\n    import feature\nexcept ImportError:\n    sys.exit(3)\n"
+            "sys.exit(0 if feature.VALUE == 2 else 4)\n")
+        if guarded == "already":
+            (self.repo / "feature.py").write_text("VALUE = 2\n")
+            self.git("add", ".")
+            self.git("commit", "-qm", "feature exists on base")
+            base = self.git("rev-parse", "HEAD").decode().strip()
+        c = self.contract()
+        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check_feature.py"], "timeout_seconds": 10,
+                               "repeat": 2, "fail_first": {"base": base, "paths": ["checks"]}}
+        return c
+
+    def test_fail_first_passes_when_test_rejects_base(self):
+        self.start(self.fail_first_fixture(2))
+        e = self.run_check()
+        self.assertEqual(e["status"], "PASS")
+        self.assertEqual([(r["phase"], r["exit_code"]) for r in e["runs"]],
+                         [("fail-first", 3), ("repeat", 0), ("repeat", 0)])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
+
+    def test_fail_first_fails_when_test_never_failed(self):
+        self.start(self.fail_first_fixture("already"))
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "FAIL")
+        self.assertIn("never failed", e["detail"])
+        self.assertEqual([r["phase"] for r in e["runs"]], ["fail-first"])
+
+    def test_fail_first_missing_base_blocks_and_cleans_up(self):
+        c = self.fail_first_fixture(2)
+        c["checks"]["test"]["fail_first"]["base"] = "no-such-revision"
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("no-such-revision", e["detail"])
+        self.assertEqual(self.git("worktree", "list", "--porcelain").decode().count("worktree "), 1)
+
+    def test_fail_first_paths_must_stay_inside_repository(self):
+        c = self.contract()
+        c["checks"]["test"]["fail_first"] = {"base": "HEAD", "paths": ["../outside"]}
+        self.assertEqual(self.start(c, code=2)["faults"],
+                         ["Check test: fail_first needs a base revision and relative test paths inside the repository"])
+
+    # R9: spin refusal per check per tree.
+    def test_third_run_on_twice_failed_tree_is_refused(self):
+        marker = self.root / "runs"
+        self.start(self.contract(f"import pathlib,sys; p=pathlib.Path({str(marker)!r}); "
+                                 "p.write_text(p.read_text() + 'x' if p.exists() else 'x'); sys.exit(1)"))
+        self.run_check(code=1)
+        self.run_check(code=1)
+        error = self.run_check(code=2)
+        self.assertIn("failed twice on this exact tree", error["reason"])
+        self.assertEqual(marker.read_text(), "xx")
+        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        self.assertEqual(spin["kind"], "soft")
+        (self.repo / "source.txt").write_text("changed\n")
+        self.run_check(code=1)
+        self.assertEqual(marker.read_text(), "xxx")
+
+    def test_spin_counts_interleaved_returns_to_a_tree(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        source = self.repo / "source.txt"
+        self.run_check(code=1)
+        source.write_text("b\n")
+        self.run_check(code=1)
+        source.write_text("original\n")
+        self.run_check(code=1)
+        self.assertIn("failed twice", self.run_check(code=2)["reason"])
+
+    # Review finding: the documented diagnose path must actually clear spin.
+    def test_diagnose_clears_spin_and_keeps_history(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        self.run_check(code=1)
+        self.run_check(code=1)
+        self.run_check(code=2)
+        fingerprint = self.call("gate", "--task", "one", code=1)["fingerprint"]
+        self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "diagnose spin")
+        self.call("durable", "--task", "one", "--location", "fixture storage receipt")
+        self.call("diagnose", "--task", "one", "--new-evidence", "fixture reproducer shows a new cause")
+        self.call("resume", "--task", "one", "--expect", fingerprint)
+        self.assertNotIn("spin", [h["code"] for h in self.call("gate", "--task", "one", code=1)["holds"]])
+        self.run_check(code=1)
+        self.assertEqual(len(json.loads(self.state.read_text())["tasks"]["one"]["evidence"]), 3)
+
+    # Review finding: returning to a twice-failed tree shows spin, not a run step that would be refused.
+    def test_gate_shows_spin_after_returning_to_failed_tree(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        source = self.repo / "source.txt"
+        self.run_check(code=1)
+        self.run_check(code=1)
+        source.write_text("b\n")
+        self.run_check(code=1)
+        source.write_text("original\n")
+        holds = self.call("gate", "--task", "one", code=1)["holds"]
+        codes = [h["code"] for h in holds]
+        self.assertIn("spin", codes)
+        self.assertNotIn("check-missing", codes)
+
+    # Review finding: fail_first paths cannot name the whole tree, Git metadata or an escaping link.
+    def test_fail_first_rejects_root_and_git_paths(self):
+        for path in (".", "./", ".git", "checks/.git/config", "/tmp/x"):
+            c = self.contract()
+            c["checks"]["test"]["fail_first"] = {"base": "HEAD", "paths": [path]}
+            self.assertEqual(self.start(c, task="t" + str(abs(hash(path))), code=2)["faults"],
+                             ["Check test: fail_first needs a base revision and relative test paths inside the repository"],
+                             path)
+
+    def test_fail_first_refuses_link_that_leaves_repository(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "check.py").write_text("import sys; sys.exit(1)\n")
+        (self.repo / "checks").symlink_to(outside, target_is_directory=True)
+        c = self.contract()
+        c["checks"]["test"] = {"argv": [sys.executable, "-B", "checks/check.py"], "timeout_seconds": 10,
+                               "fail_first": {"base": "HEAD", "paths": ["checks"]}}
+        self.start(c)
+        e = self.run_check(code=1)
+        self.assertEqual(e["status"], "BLOCKED")
+        self.assertIn("outside the repository", e["detail"])
+
+    # Review finding: an unverified PASS on a dirty tree is missing verification, not a dirty-tree problem.
+    def test_unverified_ci_receipt_on_dirty_tree_is_missing(self):
+        self.start(self.contract(required_external=["repo-ci"]))
+        (self.repo / "scratch.txt").write_text("dirty\n")
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        gate = self.call("receipt", "--task", "one", "--kind", "repo-ci", "--reference", "pending run",
+                         "--head", head, "--result", "PASS")
+        codes = [h["code"] for h in gate["holds"]]
+        self.assertIn("external-missing", codes)
+        self.assertNotIn("dirty-for-ci", codes)
+
+    def test_non_string_external_requirement_is_a_fault(self):
+        error = self.start(self.contract(required_external=[{}]), code=2)
+        self.assertEqual(error["faults"], ["External requirements must be a list of names"])
+
+    # Review decision: in PR mode the final adversarial review is the reviewed rigor's review.
+    def test_reviewed_pr_task_uses_final_adversarial_review(self):
+        self.start(self.contract(mode="pr", rigor="reviewed",
+                                 required_external=["repo-ci", "final-adversarial-review"]))
+
+    # R10, R11: briefs carry only matching guidance and never write the ledger.
+    def brief(self, role, task="one"):
+        return self.call("brief", "--task", task, "--role", role, raw=True)
+
+    def test_quick_change_lead_brief(self):
+        self.start(self.contract(rigor="quick"))
+        text = self.brief("lead")
+        self.assertIn("## Report shape", text)
+        self.assertNotIn("## Reviewed ordering", text)
+        self.assertNotIn("## Operation readback", text)
+        self.assertNotIn("roles:", text)
+
+    def test_reviewed_reviewer_brief(self):
+        self.start(self.contract(rigor="reviewed", required_external=["independent-review"]))
+        text = self.brief("reviewer")
+        self.assertIn("## Sorting findings", text)
+        self.assertIn("## Reviewed ordering", text)
+        self.assertNotIn("## Report shape", text)
+
+    def test_operation_brief(self):
+        self.start(self.contract(deliverable="operation", required_external=["operation-readback"]))
+        self.assertIn("## Operation readback", self.brief("lead"))
+
+    def test_brief_does_not_write_ledger(self):
+        self.start(self.contract())
+        before = self.state.read_bytes()
+        self.brief("child")
+        self.assertEqual(self.state.read_bytes(), before)
+
+    # R12: the always-loaded guide stays short.
+    def test_agent_guide_stays_within_word_cap(self):
+        self.assertLessEqual(len((ROOT / "AGENT.md").read_text().split()), 1200)
+
+
+if __name__ == "__main__":
+    unittest.main()

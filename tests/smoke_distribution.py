@@ -85,6 +85,8 @@ def smoke(python):
         cli('init')
         cli('start', '--task', 'one', '--repo', repo, '--contract', contract)
         accept()
+        briefing = run([commands['barline'], '--state', state, 'brief', '--task', 'one', '--role', 'lead'])
+        require('## Report shape' in briefing, 'Installed brief is missing packaged guidance')
         binding = root / 'binding.json'
 
         def enroll(path, checkout, ledger, session):
@@ -157,7 +159,7 @@ def smoke(python):
         second = json_run([commands['barline-recover'], archive, root / 'second-recovery', '--task', 'one'])
         require(second['fingerprint'] == receipt['fingerprint'], second)
         print(json.dumps({'status': 'PASS', 'version': installed['version'],
-                          'checks': ['installed module and console commands', 'check PASS',
+                          'checks': ['installed module and console commands', 'check PASS', 'packaged brief',
                                      'edit invalidates evidence', 'native allow and block',
                                      'reversible setup and exact-session enrollment',
                                      'supervised observe', 'generated recovery and resume',

@@ -35,6 +35,27 @@ External verification is recorded by the lead, not fetched or authenticated by t
 
 The canonical [review requirements](../AGENT.md) remains unchanged. Local work does not trigger it merely because this harness is used. Repo-specific requirements always win. Switching a PR contract to local to evade an obligation is prohibited.
 
+## Rigor, holds and proof
+
+A contract may set `rigor` to `quick`, `standard` or `reviewed`, and `deliverable` to `change` or `operation`. Absent fields read as `standard` and `change`; stored contracts are never rewritten, so existing ledgers behave as before. `reviewed` requires `independent-review` in `required_external`; in PR mode the required `final-adversarial-review` serves as that review, so no second receipt is needed. `operation` requires `operation-readback`, because an operation's effect lives outside the tree fingerprint. Both are recorded with `receipt --verified-by` like any external requirement. A `start --follows` successor cannot lower rigor or drop an operation deliverable.
+
+Contract validation reports every fault at once: the error JSON carries a `faults` list beside `reason`.
+
+`gate`, `assess`, `receipt` and `observe` return `holds`, one per blocker, each with `code`, `kind`, `message` and `next` (the subcommand to run after `barline --state LEDGER`), plus `passing`, the checks that pass on this tree. `reasons` and the existing lists keep their meaning, so validation status is unchanged.
+
+| Kind | Codes | Cleared by |
+| --- | --- | --- |
+| fixed | `check-missing`, `check-failed`, `check-blocked`, `check-inconclusive`, `external-missing`, `external-failed`, `dirty-for-ci`, `scope-unassessed`, `paused` | Changing the underlying fact |
+| soft | `contract-conflict`, `superseded`, `hypotheses-exhausted`, `spin` | `start --follows` with the owner's authorization, or checkpoint plus `diagnose` with new causal evidence |
+
+There is no override command: the CLI cannot authenticate owner words, so soft holds clear only through the existing recorded paths.
+
+A check may set `repeat` (1 to 100): the command runs that many times in a row with no retries and stops at the first failure. A check may set `fail_first` with a `base` revision and relative `paths` inside the repository (not the whole tree, not `.git`, and not links that resolve outside it): Barline adds a disposable detached worktree at the base beside the ledger's logs, copies those paths from the current tree, and runs the same command there first. It must fail, otherwise the check FAILs as a test that never rejected the old code. The worktree is always removed. Each run's phase and exit code are recorded in the evidence's `runs`, and every run shares one log and the per-run timeout.
+
+`run` refuses a check that already failed twice on the current tree, counted per tree so returning to an earlier tree does not reset it, and `gate` then shows a `spin` hold instead of a run step. Change the tree, or checkpoint and `diagnose`: failures recorded before the latest diagnosis stay in the history but stop counting.
+
+`brief --task TASK --role lead|child|reviewer` prints the packaged guidance sections whose `roles`, `rigor`, `deliverable` and `mode` selectors match the task, for any host to pass to an agent. It only reads the ledger. Sections live in `barline/guidance/`.
+
 ## Delegation and stopping
 
 Only the lead mutates the ledger and owns integration, evidence and completion. [AGENT.md](../AGENT.md) is the canonical delegation decision rule: the lead may choose useful specialists within authorized scope without redundant approval, and keeps small or sequential work direct. Children follow self-contained briefs and do not initialize separate ledgers. Concurrent writers use separate worktrees; read-only children may safely share a checkout. Host permissions and repository rules remain authoritative; the harness does not spawn or supervise specialists.

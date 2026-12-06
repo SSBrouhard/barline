@@ -77,7 +77,7 @@ barline --state "$demo/session.json" gate --task demo
 
 An unsuccessful newer check also prevents an older pass from reviving if the source returns to its old contents. A check that changes its own source is inconclusive.
 
-For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/blob/main/AGENT.md), your request and the target repository's instructions. Start from [contract.example.json](https://github.com/SSBrouhard/barline/blob/main/contract.example.json); replace the outcome and checks with meaningful acceptance for that task. Allowed commands can have side effects, so inspect them before running.
+For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/blob/main/AGENT.md), your request and the target repository's instructions. Start from [contract.example.json](https://github.com/SSBrouhard/barline/blob/main/contract.example.json); replace the outcome and checks with meaningful acceptance for that task. Optional `rigor` and `deliverable` fields, per-check `repeat` and `fail_first` proof, and `barline brief` are described in the [command reference](https://github.com/SSBrouhard/barline/blob/main/docs/reference.md#rigor-holds-and-proof). Allowed commands can have side effects, so inspect them before running.
 
 ## Continue from here
 
