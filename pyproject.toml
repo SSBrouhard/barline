@@ -41,3 +41,6 @@ Issues = "https://github.com/SSBrouhard/barline/issues"
 
 [tool.setuptools]
 packages = ["barline"]
+
+[tool.setuptools.package-data]
+barline = ["guidance/*.md"]

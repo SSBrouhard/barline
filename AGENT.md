@@ -6,6 +6,8 @@ Read current repository instructions and only the relevant policy/skill. Write a
 
 Use `local` for local work that does not invoke a PR/adversarial-review delivery process, unless repository policy requires that process anyway. Use `pr` when shipping a PR, running the canonical adversarial review workflow, or where required by the repo. Write a one-sentence definition of done before PR work. Only the human owner changes it. Require the repository's hosted CI and a final independent adversarial review against that scope. Show inherited failures on the baseline, and never weaken protected assertions to clear a check. Retain any stricter repository review policy. When scope needs a material change, obtain an owner decision.
 
+Set the contract's `rigor` (`quick`, `standard` or `reviewed`) and `deliverable` (`change` or `operation`) to the proof the task needs; never lower them in a follow-up. Pass each child or reviewer the output of `brief --task TASK --role ROLE`. Clear gate holds by their `next` step: fixed holds by changing the fact, soft holds only through `start --follows` or checkpoint and `diagnose`.
+
 The lead keeps one session ledger outside the repos and reuses it for follow-ups. Initialize it once with `init`, without numerical allowances. Delegated children follow their self-contained briefs and must not initialize separate ledgers or write the lead's ledger. Protect human attention through narrow task boundaries, relevant evidence and stopping when progress needs new authority or causal evidence. The harness does not meter time, model tokens or provider spending.
 
 Preserve an existing ledger with an unsupported version unchanged and resolve its conversion before continuing. Never reset, reinitialize or replace it.
