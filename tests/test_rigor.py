@@ -401,6 +401,69 @@ class RigorTests(unittest.TestCase):
         self.assertIsNone(e["runs"][0]["exit_code"])
         self.assertTrue(e["runs"][0]["detail"])
 
+    # Review finding: a contract frozen by an older release that ignored these fields cannot pass now.
+    def test_stored_contract_invalid_for_this_version_is_refused(self):
+        self.start(self.contract())
+        for change in ({"rigor": "reviewed"}, {"deliverable": "operation"}, {"checks": {"test": {
+                **self.contract()["checks"]["test"], "fail_first": {"commit": "x", "paths": ["t"]}}}}):
+            with self.subTest(change=change):
+                state = json.loads(self.state.read_text())
+                state["tasks"]["one"]["contract"] = {**self.contract(), **change}
+                self.state.write_text(json.dumps(state))
+                self.assertIn("Stored contract is invalid", self.run_check(code=2)["reason"])
+                self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "accepted", code=2)
+                gate = self.call("gate", "--task", "one", code=1)
+                self.assertEqual(gate["validation"], "BLOCKED")
+                self.assertEqual([h["code"] for h in gate["holds"]], ["contract-invalid"])
+        follow = self.contract(owner_request="owner approved a valid successor", rigor="reviewed",
+                               required_external=["independent-review"])
+        self.start(follow, task="two", follows="one")
+
+    # Review finding: the expected exit comes from the frozen contract, not the evidence's own claim.
+    def test_repeat_pass_must_match_frozen_expected_exit(self):
+        c = self.contract("import sys; sys.exit(7)")
+        c["checks"]["test"].update(repeat=2, expected_exit=7)
+        self.start(c)
+        fingerprint = self.call("gate", "--task", "one", code=1)["fingerprint"]
+        state = json.loads(self.state.read_text())
+        state["tasks"]["one"]["evidence"].append({"attempt_id": "check-x", "check": "test", "status": "PASS",
+            "exit_code": 0, "argv": c["checks"]["test"]["argv"], "expected_exit": 0, "fingerprint": fingerprint,
+            "head": self.head(), "log": str(self.root / "x.log"), "detail": "", "environment": {}, "time": 0,
+            "runs": [{"phase": "repeat", "exit_code": 0}, {"phase": "repeat", "exit_code": 0}]})
+        self.state.write_text(json.dumps(state))
+        self.assertEqual(self.call("gate", "--task", "one", code=1)["missing"], ["test"])
+        self.assertEqual(self.run_check()["status"], "PASS")
+        self.assertEqual(self.call("gate", "--task", "one", code=1)["passing"], ["test"])
+
+    # Review finding: a lead killed mid-run must still leave that run on record.
+    def test_started_repeat_run_is_on_record_before_it_finishes(self):
+        c = self.contract()
+        c["checks"]["test"]["repeat"] = 2
+        self.start(c)
+        seen = []
+        def launch(argv, cwd, out, timeout, e, s, state_path):
+            CORE.save(state_path, s)
+            seen.append(json.loads(state_path.read_text())["tasks"]["one"]["evidence"][-1]["runs"])
+            return 0, ""
+        s = json.loads(self.state.read_text())
+        with mock.patch.object(CORE, "launch", side_effect=launch):
+            CORE.execute(s, s["tasks"]["one"], "test", self.state, "one")
+        self.assertEqual([len(runs) for runs in seen], [1, 2])
+        self.assertIsNone(seen[0][0]["exit_code"])
+        self.assertEqual(s["tasks"]["one"]["evidence"][-1]["runs"],
+                         [{"phase": "repeat", "exit_code": 0}, {"phase": "repeat", "exit_code": 0}])
+
+    # Review finding: run refuses a twice-failed tree, so the gate must not also offer a rerun.
+    def test_spun_failed_check_shows_only_spin(self):
+        self.start(self.contract("import sys; sys.exit(1)"))
+        self.run_check(code=1)
+        self.run_check(code=1)
+        gate = self.call("gate", "--task", "one", code=1)
+        self.assertEqual(gate["failed"], ["test"])
+        codes = [h["code"] for h in gate["holds"]]
+        self.assertIn("spin", codes)
+        self.assertNotIn("check-failed", codes)
+
     # Review finding: resume refuses a moved tree, so the paused step says to restore it first.
     def test_paused_hold_names_tree_restore_when_tree_moved(self):
         self.start(self.contract())

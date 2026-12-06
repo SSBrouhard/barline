@@ -193,13 +193,37 @@ def contract(c):
     return c
 
 
+def contract_faults(c):
+    """Faults of a stored contract; one frozen by an older release may break rules it never knew."""
+    try:
+        contract(c)
+    except Denied as exc:
+        return exc.faults or [str(exc)]
+    return []
+
+
+def admit_contract(t):
+    faults = contract_faults(t["contract"])
+    if faults:
+        raise Denied("Stored contract is invalid for this version; continue in a linked task using "
+                     "start --follows with a valid contract: " + "; ".join(faults), faults)
+
+
+def rank(c):
+    # An unknown stored rigor ranks highest, so a follow-up cannot use it to lower the bar.
+    return RIGOR_ORDER.index(rigor(c)) if rigor(c) in RIGOR_ORDER else len(RIGOR_ORDER) - 1
+
+
 def proof_complete(check, e):
     """A PASS for a check with repeat must carry every configured run; an older release recorded one."""
     if e["status"] != "PASS" or "repeat" not in check:
         return True
+    expected = check.get("expected_exit", 0)
     runs = e.get("runs")
-    return (isinstance(runs, list) and len(runs) == check["repeat"] and
-            all(r.get("exit_code") == e.get("expected_exit", 0) for r in runs))
+    return (e.get("expected_exit", 0) == expected and isinstance(runs, list) and
+            len(runs) == check["repeat"] and
+            all(isinstance(r, dict) and type(r.get("exit_code")) is int and r["exit_code"] == expected
+                for r in runs))
 
 
 def failures_on(t, name, fingerprint):
@@ -208,7 +232,7 @@ def failures_on(t, name, fingerprint):
                if e["check"] == name and e["fingerprint"] == fingerprint and e["status"] == "FAIL")
 
 
-def holds_for(t, task_id, now, latest, missing, external):
+def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     """Typed view of every blocker. Fixed holds clear only when the fact changes; soft holds
     clear only through the existing owner paths (start --follows, checkpoint plus diagnose)."""
     def hold(code, kind, message, step):
@@ -224,10 +248,10 @@ def holds_for(t, task_id, now, latest, missing, external):
              for name in missing]
     for name, e in latest.items():
         if e["status"] == "FAIL":
-            holds.append(hold("check-failed", "fixed", f"Check {name} failed on this tree",
+            # run refuses a third attempt on this tree, so spin recovery is the only real step.
+            holds.append(spin(name) if failures_on(t, name, now["fingerprint"]) >= 2 else
+                         hold("check-failed", "fixed", f"Check {name} failed on this tree",
                               "Fix the cause, then " + run + name))
-            if failures_on(t, name, now["fingerprint"]) >= 2:
-                holds.append(spin(name))
         elif e["status"] == "BLOCKED":
             holds.append(hold("check-blocked", "fixed", f"Check {name} did not complete",
                               "Verify and clean up its owned process, then " + run + name))
@@ -256,6 +280,11 @@ def holds_for(t, task_id, now, latest, missing, external):
         holds.append(hold("contract-conflict", "soft", "Declared contract conflict",
                           f"start --task NEW --follows {task_id} --repo REPO --contract NEW.json, "
                           "with the owner's authorization in owner_request"))
+    if invalid:
+        holds.append(hold("contract-invalid", "soft", "Stored contract is invalid for this version: " +
+                          "; ".join(invalid),
+                          f"start --task NEW --follows {task_id} --repo REPO --contract NEW.json, "
+                          "with a valid contract and the owner's authorization in owner_request"))
     if t.get("superseded_by"):
         holds.append(hold("superseded", "soft", "Contract superseded by task " + t["superseded_by"],
                           "Continue in task " + t["superseded_by"]))
@@ -270,8 +299,8 @@ def holds_for(t, task_id, now, latest, missing, external):
         holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses",
                           f"checkpoint --task {task_id} --output PATH --next NOTE, "
                           f"then diagnose --task {task_id} --new-evidence NEW"))
-    # A conflicted or superseded task refuses run and assess met, so only its successor step is real.
-    for final in ("superseded", "contract-conflict"):
+    # A superseded, invalid or conflicted task refuses run and assess met, so only its successor step is real.
+    for final in ("superseded", "contract-invalid", "contract-conflict"):
         chosen = [h for h in holds if h["code"] == final]
         if chosen:
             return chosen
@@ -314,7 +343,10 @@ def gate(t, now=None, task_id="TASK"):
         elif kind == "repo-ci" and now["dirty"]:
             external.append(kind)
     reasons = []
-    contract_blocked = bool(t.get("contract_conflicts") or t.get("superseded_by"))
+    invalid = contract_faults(t["contract"])
+    contract_blocked = bool(invalid or t.get("contract_conflicts") or t.get("superseded_by"))
+    if invalid:
+        reasons.append("Stored contract is invalid for this version: " + "; ".join(invalid))
     if t.get("contract_conflicts"):
         reasons.append("Declared contract conflict; reconcile in a new task using start --follows")
     if t.get("superseded_by"):
@@ -327,7 +359,7 @@ def gate(t, now=None, task_id="TASK"):
     return {"validation": status, "scope": t["scope_outcome"], "work_state": t["work_state"],
             "head": now["head"], "fingerprint": now["fingerprint"], "missing": missing,
             "failed": failed, "blocked": blocked, "inconclusive": inconclusive, "reasons": reasons,
-            "holds": holds_for(t, task_id, now, latest, missing, external),
+            "holds": holds_for(t, task_id, now, latest, missing, external, invalid),
             "passing": [name for name, e in latest.items() if e["status"] == "PASS"],
             "follows": t.get("follows"), "superseded_by": t.get("superseded_by"),
             "contract_conflicts": t.get("contract_conflicts", []),
@@ -461,6 +493,7 @@ def launch(argv, cwd, out, timeout, e, s, state_path):
 
 def execute(s, t, name, state_path, task_id="TASK"):
     admit(t)
+    admit_contract(t)
     require(name in t["contract"]["checks"], "Command is outside frozen contract")
     c = t["contract"]["checks"][name]
     timeout = c["timeout_seconds"]
@@ -494,9 +527,18 @@ def execute(s, t, name, state_path, task_id="TASK"):
                 if runs is not None:
                     out.write(f"== run {index + 1} of {repeat} ==\n".encode())
                     out.flush()
+                if runs is not None:
+                    # Saved with the process group, so a killed lead still leaves this run on record.
+                    run_record = {"phase": "repeat", "exit_code": None,
+                                  "detail": "Run started without a recorded completion"}
+                    runs.append(run_record)
                 rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
                 if runs is not None:
-                    runs.append({"phase": "repeat", "exit_code": rc, **({"detail": detail} if detail else {})})
+                    run_record["exit_code"] = rc
+                    if detail:
+                        run_record["detail"] = detail
+                    else:
+                        del run_record["detail"]
                 if detail or rc != expected:
                     break
                 # Each later run must see the same source; a change once seen stays final even if undone.
@@ -764,9 +806,10 @@ def main(argv=None):
                                 "Reference the actual follow-up authorization in owner_request")
                         require(preceding["contract"]["mode"] != "pr" or c["mode"] == "pr",
                                 "Follow-up cannot downgrade PR obligations")
-                        require(RIGOR_ORDER.index(rigor(c)) >= RIGOR_ORDER.index(rigor(preceding["contract"])),
+                        require(rank(c) >= rank(preceding["contract"]),
                                 "Follow-up cannot lower rigor")
-                        require(deliverable(preceding["contract"]) != "operation" or deliverable(c) == "operation",
+                        # An unknown stored deliverable is treated as an operation, the stricter one.
+                        require(deliverable(preceding["contract"]) == "change" or deliverable(c) == "operation",
                                 "Follow-up must keep the operation deliverable and its readback")
                         require(set(preceding["contract"]["required_external"]) <= set(c["required_external"]),
                                 "Follow-up must retain required external obligations")
@@ -798,6 +841,7 @@ def main(argv=None):
                         if a.outcome == "met":
                             require(not t.get("contract_conflicts") and not t.get("superseded_by"),
                                     "Contract is conflicted or superseded; start a linked follow-up task")
+                            admit_contract(t)
                         if a.outcome == "conflict":
                             t.setdefault("contract_conflicts", []).append({"evidence": a.evidence, "time": time.time()})
                         else:
