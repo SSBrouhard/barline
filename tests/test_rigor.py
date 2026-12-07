@@ -351,7 +351,8 @@ class RigorTests(unittest.TestCase):
         holds = {h["code"]: h for h in self.call("gate", "--task", "one", code=1)["holds"]}
         self.assertTrue(holds["paused"]["next"].startswith("diagnose --task one"), holds["paused"]["next"])
         self.assertTrue(holds["hypotheses-exhausted"]["next"].startswith("diagnose --task one"))
-        self.assertTrue(holds["check-missing"]["next"].startswith("First clear hypotheses-exhausted"))
+        # The paused steps diagnose first and end by resuming, so clearing them clears both.
+        self.assertTrue(holds["check-missing"]["next"].startswith("First clear paused"))
 
     # fail_first is deferred to its own design; a contract naming it must not believe it ran.
     def test_fail_first_is_refused(self):
