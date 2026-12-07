@@ -8,4 +8,4 @@ After `start`, run `barline --state LEDGER brief --task TASK --role lead` and fo
 
 When delegating in T3, discover capabilities through `orchestrator_capabilities`, delegate through `delegate_task`, and retain task IDs. Inspect `task_status`, durable `t3_thread_read` records and actual artifacts before integration. Worktree children start from committed state. A runtime-mode ceiling does not enforce a read-only brief or prohibit further delegation.
 
-Only the lead updates Barline's ledger. Include live child IDs, providers, worktrees, integration state and next actions in a checkpoint handoff; preserve unintegrated artifacts separately. No T3 completion hook or fleet rollout is supplied here.
+Only the lead updates Barline's ledger. Include live child IDs, providers, worktrees, integration state and next actions in a checkpoint handoff; preserve unintegrated artifacts separately. T3 has no hook of its own; a Claude Code session inside T3 can use the Claude hook (see [completion-hooks.md](../../docs/completion-hooks.md), validated in one T3 nightly).

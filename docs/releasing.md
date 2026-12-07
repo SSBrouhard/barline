@@ -31,14 +31,18 @@ For a new setup, create a pending publisher on [PyPI's publishing page](https://
 
 The PyPI username is the account creating the pending publisher; GitHub owner is a separate field. Read back the registered publisher before considering account setup complete. Pending publishers do not reserve project names. If PyPI rejects the name, stop and choose an available distribution name before publishing.
 
-Configure the GitHub `pypi` environment to restrict deployments to tags matching `v*` and require the owner as reviewer (allowing self-review for this single-maintainer repository). Verify both settings before a release. GitHub plans can limit environment protections on private repositories. The workflow refuses private-repository publication and requires a manual tagged run with matching version confirmation. No API token secret is needed.
+Configure the GitHub `pypi` environment to restrict deployments to tags matching `v*` and require the owner as reviewer (allowing self-review for this single-maintainer repository). Verify both settings before a release. The workflow refuses publication from a private repository and requires a manual tagged run with matching version confirmation. No API token secret is needed.
 
 Official references: [create a project through Trusted Publishing](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/), [publish through GitHub Actions](https://docs.pypi.org/trusted-publishers/using-a-publisher/).
 
 ## Publish a release
 
-Public upload requires owner authorization. The workflow cannot publish while the repository is private, does not run on push/release events, and requires a manual run at a version tag with a matching version confirmation.
+Public upload requires owner authorization. The workflow does not run on push or release events; it needs a manual run at a version tag with a matching version confirmation.
 
-After approval to make the repository public and publish, verify the publisher and environment above, land a green release commit, and create a tag matching the metadata version (for example `v0.3.0`). Run **Publish to PyPI** at that tag and enter `0.3.0` as the confirmation. The workflow reruns the suite, builds distributions and checks metadata before the isolated publishing job requests an OIDC token.
+1. Bump `version` in `pyproject.toml` in a pull request; the workflow refuses a tag that does not match it.
+2. Land that commit on `main` with CI green, and verify the publisher and `pypi` environment above.
+3. Tag the release commit `vX.Y.Z` and push the tag.
+4. Run **Publish to PyPI** at that tag and enter `X.Y.Z` as the confirmation. The workflow reruns the suite, builds distributions and checks metadata before the isolated publishing job requests an OIDC token. Approve the `pypi` deployment when asked.
+5. Publish GitHub Release notes for the tag covering new features, behavior changes for existing users and compatibility.
 
-Inspect the workflow result and PyPI project owner, version, files, hashes and attestations. Then install the exact version into a fresh environment using public instructions. A green build without a completed upload is not a release; a successful upload without installed verification is not a verified first-use result. PyPI versions are immutable, so repair a bad release with a new version, not an overwrite.
+Inspect the workflow result and PyPI project owner, version, files, hashes and attestations. Then install the exact version into a fresh environment using the public instructions. A green build without a completed upload is not a release; a successful upload without installed verification is not a verified release. PyPI versions are immutable, so repair a bad release with a new version, not an overwrite.

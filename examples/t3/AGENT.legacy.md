@@ -22,7 +22,7 @@ In T3, discover providers/models with `orchestrator_capabilities` and use `deleg
 
 Match the task shape: investigations collect evidence before conclusions and make no edits; bug fixes reproduce the user's failure before repair; features define intended and protected behavior; refactors capture existing behavior and prove equivalence; performance work measures and validates a baseline; boundary-crossing designs compare materially different approaches before choosing one.
 
-Consult [PRINCIPLES.md](PRINCIPLES.md) only for relevant triggers; repository policy, the frozen contract and this guide take precedence.
+Consult [PRINCIPLES.md](../../PRINCIPLES.md) only for relevant triggers; repository policy, the frozen contract and this guide take precedence.
 
 Run approved local checks by name through the harness. A passing command establishes its defined check, not the meaning of every acceptance criterion. Assess the bar with behavioral evidence. Changes invalidate prior results. Missing/blocked/inconclusive checks cannot become PASS. Ordinary PR external receipts are pointers; after actually consulting authoritative CI/independent review evidence, record a PASS receipt with its exact source/revision and `--verified-by`. That declaration records your verification; the CLI cannot authenticate it. Never use it for another agent's unverified green claim. Report local and externally observed evidence clearly.
 

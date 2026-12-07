@@ -2,12 +2,11 @@
 
 Installed use: replace `python3 -B /absolute/path/to/barline/hooks/stop.py` in the examples with the absolute path to your environment's `barline-hook` executable. Find it with `command -v barline-hook`. Keep that environment installed and use its absolute path in native configuration. The source-checkout commands below remain supported.
 
-
 The shared guard observes one explicitly enrolled native lead session and task. It never runs checks, assesses acceptance, records CI/review receipts, fetches evidence or changes a ledger. Client protocol adapters and opt-in registration are separate from this shared boundary. No configuration is activated by adding these files.
 
 ## Reversible setup
 
-`barline-hook` provides reversible `install`, `doctor`, `uninstall` and `unenroll` commands. Package installation alone never registers or activates hooks.
+`barline-hook` provides reversible `install`, `doctor`, `uninstall` and `unenroll` commands (plus `enroll`, below). Package installation alone never registers or activates hooks.
 
 ```sh
 barline-hook install --client codex              # preview only
@@ -196,7 +195,7 @@ Each example registers synchronous pre-turn (`PreInvocation` for Antigravity, `U
 
 Grok scans Claude-compatible hook sources by default. These older **explicit-binding** examples reject a wrong-client event; do not place the Claude example in a source that Grok also scans without reviewing that conflict. The directory-mode installer ignores valid foreign envelopes and needs no change to compatibility scanning. Preserve unrelated hooks and trust settings; do not disable vendor scanning wholesale merely to install Barline. Inspect the actual hook inventory before claiming native support.
 
-### Verification boundary
+## Verification boundary
 
 ### Setup and wrapper-app validation, 2026-10-27
 
@@ -210,7 +209,7 @@ Process fixtures in `tests/fixtures/hooks/` are source-derived examples, not nat
 
 ### Native validation status, 2026-10-20
 
-Native loading and Stop behavior were observed in the following exact versions and launch modes using disposable repositories and client profiles/settings. The release preparation suite has 77 tests. The original native smoke run accompanied 71 tests; follow-up regressions cover failed prompt recording, worker deadlines, lightweight turn validation and timeout cleanup. Native prompt-recovery observations are recorded separately. Release preparation passed hosted CI on macOS/Linux with Python 3.10/3.14, including installation smoke tests for both the wheel and sdist.
+Native loading and Stop behavior were observed in the following exact versions and launch modes using disposable repositories and client profiles/settings. The release preparation suite had 77 tests at that date. The original native smoke run accompanied 71 tests; follow-up regressions cover failed prompt recording, worker deadlines, lightweight turn validation and timeout cleanup. Native prompt-recovery observations are recorded separately. Release preparation passed hosted CI on macOS/Linux with Python 3.10/3.14, including installation smoke tests for both the wheel and sdist.
 
 | Client | Observed launch | Observed outcomes and limits |
 | --- | --- | --- |
@@ -220,6 +219,6 @@ Native loading and Stop behavior were observed in the following exact versions a
 
 These are observed workflow guards, not guarantees that a client cannot stop. Native failures, trust settings, cancellation and continuation caps can bypass enforcement while the Barline task remains nonpassing. A stopped client, exit 0 or a model's final text is never a Barline completion receipt. Do not raise native caps or install trust bypasses automatically.
 
-The smoke fixtures used explicitly selected existing configured model routes; credentials stayed in process memory/environment. No global/fleet hook activation or trust configuration was changed. Test processes were stopped or exited; local disposable fixtures and sanitized outcome receipts remain under the originating task's work/native-smoke directory. Exact commands, outcomes, recovery rebinding evidence and remaining coverage limits are recorded under [PORT-86](https://linear.app/stephen-portfolio/issue/PORT-86). Interactive Claude trust, other versions/modes, other operating systems and T3-mediated paths remain unverified. Revalidate after native protocol or trust changes, and enroll a fresh binding after recovery.
+The smoke fixtures used explicitly selected existing configured model routes; credentials stayed in process memory/environment. No global hook activation or trust configuration was changed, and test processes were stopped or exited. Exact commands and outcomes were recorded in the maintainer's tracker and are not published. Interactive Claude trust, other versions/modes and other operating systems remained unverified at that date; see the 2026-10-27 section for the one validated T3 path. Revalidate after native protocol or trust changes, and enroll a fresh binding after recovery.
 
 The protocol sources consulted for this adapter implementation are the official [Antigravity hooks documentation](https://antigravity.google/docs/hooks.md), [Claude Code hooks reference](https://code.claude.com/docs/en/hooks), [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks#stop), and [Grok CLI hooks guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md). Native timeout/crash/malformed-output behavior can fail open across clients (including Antigravity and Grok). A client stopping despite a guard failure is a protection limit, never evidence that Barline passed.

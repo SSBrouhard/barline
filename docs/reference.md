@@ -19,8 +19,8 @@ The lead compares each follow-up against the current contract. Clarifications th
 If a contradiction is identified, declare it immediately, even if the replacement contract is not ready:
 
 ```bash
-python3 /path/barline/lean.py --state /path/work/session.json assess --task fix --outcome conflict --evidence 'Follow-up request requires input validation excluded by fix'
-python3 /path/barline/lean.py --state /path/work/session.json start --task validate --follows fix --repo /path/repo --contract /path/work/validate.json
+barline --state /path/work/session.json assess --task fix --outcome conflict --evidence 'Follow-up request requires input validation excluded by fix'
+barline --state /path/work/session.json start --task validate --follows fix --repo /path/repo --contract /path/work/validate.json
 ```
 
 `conflict` is sticky: later assessments cannot remove it or mark that task met. `start --follows` atomically records both task links and supersedes the predecessor. Its contract, check evidence and receipts remain unchanged as history, but its gate cannot PASS again. Reconciliation consists of completing the successor against its accurate new acceptance bar, not rewriting or reopening the old contract. A material follow-up can use `--follows` directly when no interim conflict declaration is needed.
@@ -33,22 +33,38 @@ For PR delivery set `mode` to `pr`, retain the existing repo requirements and in
 
 External verification is recorded by the lead, not fetched or authenticated by this CLI. The flag is an evidence declaration, not an approval request or security proof. Do not add it to an unverified agent claim. The lead's final report must name the independently observed checks/revision, required review independence, and this automation limit.
 
-The canonical [review requirements](../AGENT.md) remains unchanged. Local work does not trigger it merely because this harness is used. Repo-specific requirements always win. Switching a PR contract to local to evade an obligation is prohibited.
+[AGENT.md](../AGENT.md)'s review requirements are unchanged. Local work does not trigger them merely because this harness is used. Repo-specific requirements always win. Switching a PR contract to local to evade an obligation is prohibited.
 
 ## Rigor, holds and proof
 
-A contract may set `rigor` to `quick`, `standard` or `reviewed`, and `deliverable` to `change` or `operation`. Absent fields read as `standard` and `change`; stored contracts are never rewritten, so existing ledgers behave as before. `reviewed` requires `independent-review` in `required_external`; in PR mode the required `final-adversarial-review` serves as that review, so no second receipt is needed. `operation` requires `operation-readback`, because an operation's effect lives outside the tree fingerprint. Both are recorded with `receipt --verified-by` like any external requirement. A `start --follows` successor cannot lower rigor or drop an operation deliverable.
+A contract may set `rigor` to `quick`, `standard` or `reviewed`, and `deliverable` to `change` or `operation`. Absent fields read as `standard` and `change`, and stored contracts are never rewritten. A stored contract that breaks a rule of this version is reported as `contract-invalid` (below). `reviewed` requires `independent-review` in `required_external`; in PR mode the required `final-adversarial-review` serves as that review, so no second receipt is needed. `operation` requires `operation-readback`, because an operation's effect lives outside the tree fingerprint. Both are recorded with `receipt --verified-by` like any external requirement. A `start --follows` successor cannot lower rigor or drop an operation deliverable.
 
 Contract validation reports every fault at once: the error JSON carries a `faults` list beside `reason`.
 
-`gate`, `assess`, `receipt` and `observe` return `holds`, one per blocker, each with `code`, `kind`, `message` and `next` (the subcommand to run after `barline --state LEDGER`), plus `passing`, the checks that pass on this tree. `reasons` and the existing lists keep their meaning, so validation status is unchanged.
+`gate`, `status`, `assess`, `receipt` and `observe` return `holds`, one per blocker, each with `code`, `kind`, `message` and `next` (prose of the hold's steps; Barline commands in it run after `barline --state LEDGER`), plus `passing`, the checks that pass on this tree. `reasons` and the existing lists keep their meaning, so validation status is unchanged.
 
 | Kind | Codes | Cleared by |
 | --- | --- | --- |
 | fixed | `check-missing`, `check-failed`, `check-blocked`, `check-inconclusive`, `external-missing`, `external-failed`, `dirty-for-ci`, `scope-unassessed`, `paused` | Changing the underlying fact |
-| soft | `contract-invalid`, `contract-conflict`, `superseded`, `hypotheses-exhausted`, `spin` | `start --follows` with the owner's authorization, or checkpoint plus `diagnose` with new causal evidence |
+| soft | `contract-invalid`, `contract-conflict`, `superseded`, `hypotheses-exhausted`, `spin` | Their listed steps only: `start --follows` with the owner's authorization, checkpoint plus `diagnose` with new causal evidence, or for `spin` a changed tree. A superseded task never clears; continue in its successor. |
 
-A superseded task shows only its successor hold, and a conflicted one only its `start --follows` step, since both refuse check and acceptance work. A stored contract that breaks a rule of this version, such as one frozen by an older release that ignored `rigor`, `deliverable` or `fail_first`, is `contract-invalid`: `run` and `assess --outcome met` refuse it, `gate` and `observe` report it, and the only step is a linked task with a valid contract. On a paused task or one with two failed hypotheses, check steps start with `First clear CODE`, and a task that is both is told to `diagnose` before resuming, with check steps pointing to the paused hold since its steps clear both. Recovery through checkpoint and `diagnose` ends with `durable` and `resume`, because `run` refuses a paused task. A paused task's `spin` hold points straight to `diagnose`, which needs the task still paused. When the tree has moved since the checkpoint, the paused hold says to restore the checkpoint tree before `durable` and `resume --expect`. Each hold in `gate` output also has `steps`: alternatives, each an ordered list. A step is `{"cli": TEXT, "argv": [...], "fill": [...]}`, a Barline command whose `fill` indexes the upper-case placeholders in `argv` (literal arguments are never placeholders); `{"do": KEY, "text": TEXT}`, an action outside Barline; or `{"clear": CODE}`, another hold to clear first. `next` is their prose, and `observe` leaves `steps` out to keep the hook's response small. External receipts record the result actually read (`RESULT`), and hosted CI is requested only for a clean candidate. Checkpoint recovery saves the archive and latest ledger before `durable` and the finalized ledger after `resume`; a missing or changed local archive is recovered or replaced by a new checkpoint. When clearing a hold restores another tree, check steps say to read the gate again. `tests/test_next_steps.py` follows every alternative of every hold in its listed state combinations and fails if Barline refuses a suggested command or the followed hold is left unchanged; other combinations are not exhaustively verified. There is no override command: the CLI cannot authenticate owner words, so soft holds clear only through the existing recorded paths.
+Each hold in `gate` output also has `steps`: alternatives, each an ordered list. A step is one of:
+
+- `{"cli": TEXT, "argv": [...], "fill": [...]}`: a Barline command whose `fill` indexes the upper-case placeholders in `argv` (literal arguments are never placeholders);
+- `{"do": KEY, "text": TEXT}`: an action outside Barline;
+- `{"clear": CODE}`: another hold to clear first.
+
+`next` is their prose, and `observe` leaves `steps` out to keep the hook's response small. Steps follow these rules:
+
+- A superseded task shows only its successor hold, and a conflicted one only its `start --follows` step, since both refuse check and acceptance work.
+- A stored contract that breaks a rule of this version, such as one frozen by an older release that ignored `rigor`, `deliverable` or `fail_first`, is `contract-invalid`: `run` and `assess --outcome met` refuse it, `gate` and `observe` report it, and the only step is a linked task with a valid contract.
+- On a paused task or one with two failed hypotheses, check steps start with `First clear CODE`. A task that is both is told to `diagnose` before resuming, with check steps pointing to the paused hold, since its steps clear both.
+- Recovery through checkpoint and `diagnose` ends with `durable` and `resume`, because `run` refuses a paused task. A paused task's `spin` hold points straight to `diagnose`, which needs the task still paused.
+- When the tree has moved since the checkpoint, the paused hold says to restore the checkpoint tree before `durable` and `resume --expect`. When clearing a hold restores another tree, check steps say to read the gate again.
+- Checkpoint recovery saves the archive and latest ledger before `durable` and the finalized ledger after `resume`; a missing or changed local archive is recovered or replaced by a new checkpoint.
+- External receipts record the result actually read (`RESULT`), and hosted CI is requested only for a clean candidate.
+
+There is no override command: the CLI cannot authenticate owner words, so soft holds clear only through the existing recorded paths.
 
 A check may set `repeat` (1 to 100): the command runs that many times in a row with no retries and stops at the first failure, or INCONCLUSIVE as soon as a run is seen to change the tree, even if a later run restores it. Each run's exit code is recorded in the evidence's `runs`, every run shares one log and the per-run timeout, and a run cut short by a timeout or interruption is recorded too. The gate counts a repeat PASS only when its evidence holds exactly that many runs, all with the contract's expected exit. Each run is recorded before it starts, so a lead killed mid-run still leaves it on record with no exit code. `fail_first` (proof that a new test rejects the old code) is not supported, and a contract that sets it is refused. A gate-grade version needs per-runner instrumentation and isolation that a zero-dependency, procedural tool cannot provide, so new tests prove themselves through the packaged guidance instead: the author reports each test's failure output, and the reviewer asks for it before accepting the test.
 
@@ -73,7 +89,7 @@ A checkpoint plus `diagnose --task fix --new-evidence 'new reproducer/source fin
 ## Checkpoint and resume
 
 ```bash
-python3 /path/barline/lean.py --state /path/work/session.json checkpoint --task fix --output /path/work/fix-checkpoint.tar.gz --next 'Inspect failing fixture, then rerun test'
+barline --state /path/work/session.json checkpoint --task fix --output /path/work/fix-checkpoint.tar.gz --next 'Inspect failing fixture, then rerun test'
 ```
 
 The archive contains Git history, the actual nonignored working files (including untracked work), staged patch, ledger, check logs and a short resume note. Deleted files are absent from `worktree/`; recovery replaces the cloned worktree before overlaying the captured files. Named branches, detached HEAD, staged changes, file modes and symlinks retain their fingerprint identity. Submodules/special files are rejected rather than incompletely preserved. Ignored files, credentials, external services and installed dependencies are outside the archive's coverage. Use an adapter if unfinished work depends on them. Tracked/nonignored files are included as-is; preserve only in an authorized destination with the appropriate access.
@@ -87,14 +103,14 @@ Child tasks and separate worktrees are outside this archive. Before checkpointin
 Local archives are explicitly **unconfirmed**. Save the archive AND the latest session ledger in an authorized persistent destination. After observing its successful save receipt, record:
 
 ```bash
-python3 /path/barline/lean.py --state /path/work/session.json durable --task fix --location 'returned persistent file/version identity'
-python3 /path/barline/lean.py --state /path/work/session.json resume --task fix --expect RECORDED_FINGERPRINT
+barline --state /path/work/session.json durable --task fix --location 'returned persistent file/version identity'
+barline --state /path/work/session.json resume --task fix --expect RECORDED_FINGERPRINT
 ```
 
-Persist the finalized ledger as well. The archive's embedded ledger is the pre-receipt recovery record. Restore a trusted checkpoint with the companion `recover.py` installed beside the same version of `lean.py`:
+Persist the finalized ledger as well. The archive's embedded ledger is the pre-receipt recovery record. Restore a trusted checkpoint with `barline-recover` from the same installed version (in a source checkout, `python3 recover.py` beside the same `lean.py`):
 
 ```sh
-python3 /path/barline/recover.py /path/fix-checkpoint.tar.gz /path/NEW-recovery-directory --task fix
+barline-recover /path/fix-checkpoint.tar.gz /path/NEW-recovery-directory --task fix
 ```
 
 The destination must not exist, and its parent must exist. The helper validates archive paths and member types, creates `repo/`, restores the recorded named branch or detached HEAD, replays the index, and verifies the full fingerprint. It copies the original archive without changing its bytes, restores every available task log using the manifest, and writes a relocated `state.json`. Only the selected task's checkout path is changed; other checkout paths remain historical because their repositories are outside this checkpoint. Contracts, conflicts, check results, external receipts, hypotheses and embedded event history stay intact. Original embedded records remain in `archived-state.json` and `archived-log-manifest.json`. Unavailable unfinished logs remain absent; the recovery result lists them with unknown creation history.
@@ -107,9 +123,9 @@ For older format-2 archives, use the same companion command rather than the old 
 
 New ledgers use format `version: 2` with `tasks` and `events`. Tasks have no deadline, and sessions have no `limits`, `used_seconds`, `attention_minutes` or `reservations`. Check records contain results, exact-tree identity, logs, timestamps and the process group when available, with no cumulative spending or elapsed-time accounting. `reserve`, `settle`, `attention` and `extend` are removed, as are `--minutes`, `--execution-seconds`, `--attention-minutes` and `--helpers`.
 
-Format-1 ledgers from the budgeted v0.1 implementation are rejected unchanged, including expired ledgers. There is no compatibility mode, automatic migration or reset. Before continuing one, back up the original, inspect held reservations and unfinished checks, and verify/clean up any owned work. A reviewed conversion must retain task IDs, contracts, links, conflicts, evidence, hypotheses, checkpoints and event history in the same session; remove the obsolete session accounting fields and task deadlines, and set the format to 2. An unfinished check needs a BLOCKED result so an earlier PASS is not exposed. Preserve the old ledger as the historical source for removed accounting. Update recovered checkpoint ledgers consistently and re-confirm any changed archive identity. Do not simply change the version number or initialize another ledger to abandon history. No existing session files are converted by this code change.
+Format-1 ledgers from the budgeted v0.1 implementation are rejected unchanged, including expired ledgers. There is no compatibility mode, automatic migration or reset. Before continuing one, back up the original, inspect held reservations and unfinished checks, and verify/clean up any owned work. A reviewed conversion must retain task IDs, contracts, links, conflicts, evidence, hypotheses, checkpoints and event history in the same session; remove the obsolete session accounting fields and task deadlines, and set the format to 2. An unfinished check needs a BLOCKED result so an earlier PASS is not exposed. Preserve the old ledger as the historical source for removed accounting. Update recovered checkpoint ledgers consistently and re-confirm any changed archive identity. Do not simply change the version number or initialize another ledger to abandon history. Barline does not convert existing ledgers.
 
-## What v0.2 controls
+## What Barline controls
 
 | Boundary | Behavior |
 | --- | --- |
@@ -120,14 +136,12 @@ Format-1 ledgers from the budgeted v0.1 implementation are rejected unchanged, i
 | CI/publication | No launcher or cost meter; external requirements remain explicit |
 | Persistent checkpoint | Archive verified locally, then operator-confirmed save receipt |
 
-The ledger is editable by its owner. This is a workflow guard, not a hostile-agent security boundary. There is no hidden root authority, new orchestrator, billing change or fleet rollout. Notion-authored reusable skills and generated plugins remain their existing source of truth; `AGENT.md` is this executable's session guide, not a published skill. Repo adapters are command/source indexes to refresh in the actual checkout.
+The ledger is editable by its owner. This is a workflow guard, not a hostile-agent security boundary. There is no hidden root authority or orchestrator. `AGENT.md` is this executable's session guide, not a published skill. Repo adapters are command/source indexes to refresh in the actual checkout.
 
 Run the meaningful boundary tests from this package:
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
 ```
 
 GitHub Actions runs the same full suite for pull requests and pushes to `main`, on macOS and Linux with Python 3.10 and 3.14. See `.github/workflows/ci.yml`. These checks exercise the CLI; fresh T3 conversations remain separate integration validation.
-
-Revise when real work shows a defect or unnecessary friction. No minimum task count, baseline campaign or 30% pass/fail target.
