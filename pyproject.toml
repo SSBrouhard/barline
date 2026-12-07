@@ -38,6 +38,7 @@ barline-hook = "barline.hook:main"
 Homepage = "https://github.com/SSBrouhard/barline"
 Repository = "https://github.com/SSBrouhard/barline"
 Issues = "https://github.com/SSBrouhard/barline/issues"
+Changelog = "https://github.com/SSBrouhard/barline/releases"
 
 [tool.setuptools]
 packages = ["barline"]

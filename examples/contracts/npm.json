@@ -2,6 +2,8 @@
   "goal": "Implement the requested npm project change.",
   "owner_request": "Replace with the current user request reference.",
   "mode": "local",
+  "rigor": "standard",
+  "deliverable": "change",
   "non_goals": ["Registry publication", "Unrelated dependency upgrades"],
   "must_happen": ["Task-specific observable behavior", "Existing tests remain passing"],
   "must_never": ["Treat local tests as proof of hosted CI"],

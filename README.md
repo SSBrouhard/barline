@@ -77,7 +77,13 @@ barline --state "$demo/session.json" gate --task demo
 
 An unsuccessful newer check also prevents an older pass from reviving if the source returns to its old contents. A check that changes its own source is inconclusive.
 
-For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/blob/main/AGENT.md), your request and the target repository's instructions. Start from [contract.example.json](https://github.com/SSBrouhard/barline/blob/main/contract.example.json); replace the outcome and checks with meaningful acceptance for that task. Optional `rigor` and `deliverable` fields, per-check `repeat` proof, and `barline brief` are described in the [command reference](https://github.com/SSBrouhard/barline/blob/main/docs/reference.md#rigor-holds-and-proof). Allowed commands can have side effects, so inspect them before running.
+A gate that does not pass lists `holds`, one per blocker, and each hold's `next` says what to do, such as `run --task demo --check content` after the edit above. More of the workflow:
+
+- Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
+- `barline --state LEDGER brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.
+- `run` refuses a third attempt at a check that already failed twice on the same tree; change the tree or diagnose first.
+
+For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/blob/main/AGENT.md), your request and the target repository's instructions. Start from [contract.example.json](https://github.com/SSBrouhard/barline/blob/main/contract.example.json); replace the outcome and checks with meaningful acceptance for that task. Holds, rigor, per-check `repeat` proof and `brief` are described in the [command reference](https://github.com/SSBrouhard/barline/blob/main/docs/reference.md#rigor-holds-and-proof). Allowed commands can have side effects, so inspect them before running.
 
 ## Continue from here
 
@@ -90,7 +96,7 @@ From a source checkout, run the regression suite with `python3 -B -m unittest di
 
 ## Limits
 
-Barline is a workflow guard for cooperative agents. The owner can edit the ledger; acceptance judgments and CI/review receipts are lead-recorded declarations. It fingerprints HEAD, branch, index, tracked files and nonignored untracked files. Ignored files, dependencies and external services need their own checks.
+Barline is a workflow guard for cooperative agents. The owner can edit the ledger; acceptance judgments, CI/review receipts and operation readbacks are lead-recorded declarations. It fingerprints HEAD, branch, index, tracked files and nonignored untracked files. Ignored files, dependencies and external services need their own checks.
 
 Hooks reduce premature completion when the client loads and runs them. Native trust settings, missing executables, timeouts, crashes and continuation caps can still let a client stop without a Barline PASS. Explicit pauses and handoffs are not acceptance. Native support claims are limited to the versions and launch modes documented in the hook guide.
 
