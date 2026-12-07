@@ -242,9 +242,17 @@ def failures_on(t, name, fingerprint):
                if e["check"] == name and e["fingerprint"] == fingerprint and e["status"] == "FAIL")
 
 
-def cli(command):
-    """A Barline command the next step runs; placeholders are upper-case words."""
-    return {"cli": command}
+def ph(name):
+    """A placeholder argument the agent fills in, such as PATH or RESULT."""
+    return {"ph": name}
+
+
+def cli(*parts):
+    """A Barline command as literal arguments plus marked placeholders, so no value is re-parsed."""
+    argv = [p["ph"] if isinstance(p, dict) else str(p) for p in parts]
+    fill = [i for i, p in enumerate(parts) if isinstance(p, dict)]
+    return {"cli": " ".join(a if i in fill else shlex.quote(a) for i, a in enumerate(argv)),
+            "argv": argv, "fill": fill}
 
 
 def do(action, text):
@@ -264,6 +272,14 @@ def render(steps):
     return ", or ".join(sequence(seq) for seq in steps)
 
 
+def archive_verified(t):
+    cp = t.get("checkpoint", {})
+    try:
+        return bool(cp.get("sha256")) and file_sha256(cp["path"]) == cp["sha256"]
+    except (OSError, KeyError, TypeError):
+        return False
+
+
 def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     """Typed view of every blocker. Fixed holds clear only when the fact changes; soft holds
     clear only through the existing owner paths (start --follows, checkpoint plus diagnose).
@@ -271,23 +287,32 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     def hold(code, kind, message, *steps):
         return {"code": code, "kind": kind, "message": message, "steps": [list(seq) for seq in steps]}
     def run(name):
-        return cli(f"run --task {task_id} --check {name}")
+        return cli("run", "--task", task_id, "--check", name)
+    reread = do("reread-gate", "Read the gate again and follow its new steps")
     def reopen(fingerprint):
-        return [do("preserve-archive", "Copy the checkpoint archive to authorized durable storage"),
-                cli(f"durable --task {task_id} --location RECEIPT"),
-                cli(f"resume --task {task_id} --expect {fingerprint}")]
-    # Diagnosis needs a paused task, so recovery ends by resuming the tree it checkpointed.
-    checkpoint_then_diagnose = [cli(f"checkpoint --task {task_id} --output PATH --next NOTE"),
-                                cli(f"diagnose --task {task_id} --new-evidence NEW"), *reopen(now["fingerprint"])]
+        # The docs require the archive and latest ledger saved before durable, and the finalized ledger after.
+        return [do("preserve-archive", "Save the checkpoint archive and the latest session ledger "
+                   "to authorized durable storage"),
+                cli("durable", "--task", task_id, "--location", ph("RECEIPT")),
+                cli("resume", "--task", task_id, "--expect", fingerprint),
+                do("persist-ledger", "Save the finalized session ledger to the same storage")]
+    checkpoint = cli("checkpoint", "--task", task_id, "--output", ph("PATH"), "--next", ph("NOTE"))
+    diagnose = cli("diagnose", "--task", task_id, "--new-evidence", ph("NEW"))
+    # Diagnosis needs a paused task, so recovery from an active task ends by resuming the tree it checkpointed.
+    recover = [checkpoint, diagnose, *reopen(now["fingerprint"])]
+    spin_first = {}
     def spin(name, first=()):
-        return hold("spin", "soft", f"Check {name} failed twice on this exact tree",
-                    [*first, do("change-tree", "Change the tree"), run(name)],
-                    [*first, *checkpoint_then_diagnose])
-    receipt = (f"receipt --task {task_id} --kind {{kind}} --reference URL --head {{head}} "
-               "--result PASS --verified-by SOURCE")
+        h = hold("spin", "soft", f"Check {name} failed twice on this exact tree",
+                 [*first, do("change-tree", "Change the tree"), run(name)], [*first, *recover])
+        spin_first[id(h)] = list(first)
+        return h
+    def receipt(kind, head):
+        return cli("receipt", "--task", task_id, "--kind", kind, "--reference", ph("URL"), "--head", head,
+                   "--result", ph("RESULT"), "--verified-by", ph("SOURCE"))
     def successor(why):
         return [do("owner-authorization", f"Write NEW.json {why}, citing the owner's authorization in owner_request"),
-                cli(f"start --task NEW --follows {task_id} --repo REPO --contract NEW.json")]
+                cli("start", "--task", ph("NEW"), "--follows", task_id, "--repo", ph("REPO"),
+                    "--contract", ph("NEW.json"))]
     cleanup = {"BLOCKED": do("clean-up-process", "Verify and clean up its owned process"),
                "INCONCLUSIVE": do("inspect-changes", "Inspect the changes")}
     # A check missing here may still be refused by run when this tree already failed it twice.
@@ -312,25 +337,26 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     for kind in external:
         receipts = [r for r in t["external"] if r["kind"] == kind and r["head"] == now["head"] and
                     r.get("fingerprint") == now["fingerprint"]]
-        if (kind == "repo-ci" and now["dirty"] and receipts and receipts[-1]["result"] == "PASS" and
-                receipts[-1].get("verified_by")):
-            holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree",
-                              [do("commit-or-clean", "Commit or clean the tree"),
-                               do("consult-source", "Rerun CI on the new HEAD and read its result"),
-                               cli(receipt.format(kind=kind, head="HEAD"))]))
+        # Hosted CI sees only committed work, so a dirty tree is committed or cleaned before CI is consulted.
+        ci_needs_clean = kind == "repo-ci" and now["dirty"]
+        new_ci = [do("commit-or-clean", "Commit or clean the tree"),
+                  do("consult-source", "Run CI on the new HEAD and read its result"), receipt(kind, ph("HEAD"))]
+        if (ci_needs_clean and receipts and receipts[-1]["result"] == "PASS" and receipts[-1].get("verified_by")):
+            holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree", new_ci))
         elif receipts and receipts[-1]["result"] == "FAIL":
             holds.append(hold("external-failed", "fixed", f"External requirement {kind} failed on this head",
                               [do("fix-cause", "Fix the cause"),
                                do("consult-source", f"Get a new {kind} result for the resulting HEAD and read it"),
-                               cli(receipt.format(kind=kind, head="HEAD"))]))
+                               receipt(kind, ph("HEAD"))]))
         else:
             holds.append(hold("external-missing", "fixed",
                               f"External requirement {kind} has no verified PASS on this exact tree",
+                              new_ci if ci_needs_clean else
                               [do("consult-source", f"Actually consult the {kind} source for this tree"),
-                               cli(receipt.format(kind=kind, head=now["head"]))]))
+                               receipt(kind, now["head"])]))
     if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
         holds.append(hold("scope-unassessed", "fixed", "Lead must assess the frozen acceptance bar on this exact tree",
-                          [cli(f"assess --task {task_id} --outcome met --evidence EVIDENCE")]))
+                          [cli("assess", "--task", task_id, "--outcome", "met", "--evidence", ph("EVIDENCE"))]))
     if t.get("contract_conflicts"):
         holds.append(hold("contract-conflict", "soft", "Declared contract conflict",
                           successor("reconciling the conflict")))
@@ -340,15 +366,25 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     if t.get("superseded_by"):
         holds.append(hold("superseded", "soft", "Contract superseded by task " + t["superseded_by"],
                           [do("continue-in", "Continue in task " + t["superseded_by"])]))
+    tree_changes = False
     if t["work_state"] == "PAUSED":
         saved = t.get("checkpoint_snapshot", {}).get("fingerprint")
-        steps = reopen(saved)
+        restore = []
         if saved != now["fingerprint"]:
             # resume refuses a tree that differs from the checkpoint.
-            steps.insert(0, do("restore-checkpoint-tree", f"Restore the checkpoint tree (fingerprint {saved})"))
-        holds.append(hold("paused", "fixed", "Task is paused", steps))
+            restore = [do("restore-checkpoint-tree", f"Restore the checkpoint tree (fingerprint {saved})")]
+            tree_changes = True
+        if archive_verified(t):
+            holds.append(hold("paused", "fixed", "Task is paused", [*restore, *reopen(saved)]))
+        else:
+            # durable refuses a missing or changed archive.
+            path = t.get("checkpoint", {}).get("path", "")
+            holds.append(hold("paused", "fixed", "Task is paused and its local checkpoint archive is missing or changed",
+                              [do("recover-archive", f"Recover the verified checkpoint archive at {path}"),
+                               *restore, *reopen(saved)],
+                              [checkpoint, *reopen(now["fingerprint"])]))
     if t["failed_hypotheses"] >= 2:
-        holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses", checkpoint_then_diagnose))
+        holds.append(hold("hypotheses-exhausted", "soft", "Two failed repair hypotheses", recover))
     # A superseded, invalid or conflicted task refuses run and assess met, so only its successor step is real.
     for final in ("superseded", "contract-invalid", "contract-conflict"):
         chosen = [h for h in holds if h["code"] == final]
@@ -356,7 +392,6 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
             holds = chosen
             break
     codes = {h["code"] for h in holds}
-    diagnose = cli(f"diagnose --task {task_id} --new-evidence NEW")
     if {"paused", "hypotheses-exhausted"} <= codes:
         # resume refuses an exhausted task and diagnose needs a paused one, so diagnosis comes first.
         for h in holds:
@@ -369,12 +404,14 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     for h in holds:
         if h["code"] == "spin" and "paused" in codes:
             # Already checkpointed; diagnose needs the task still paused, and resume would undo that.
-            h["steps"] = [[diagnose]]
+            h["steps"] = [[*spin_first[id(h)], diagnose, reread]]
         elif h["code"] == "spin" and admission:
-            # run is refused until diagnosis, so only the checkpoint-plus-diagnose path is real.
-            h["steps"] = [checkpoint_then_diagnose]
+            # run is refused until diagnosis, so only the recovery path is real; cleanup still comes first.
+            h["steps"] = [[*spin_first[id(h)], *recover]]
         elif admission and h["code"].startswith("check-"):
-            h["steps"] = [[{"clear": admission}, *seq] for seq in h["steps"]]
+            # A prerequisite that moves the tree can change which checks are allowed, so re-read the gate.
+            h["steps"] = [[{"clear": admission}, reread] if tree_changes else [{"clear": admission}, *seq]
+                          for seq in h["steps"]]
     for h in holds:
         h["next"] = render(h["steps"])
     return holds
@@ -480,6 +517,8 @@ def observe(state, task, repo=None):
     with observation_task(state, task, repo) as (path, raw, t, target, repos):
         before = snapshot(target, readonly=True)
         result = gate(t, now=before, task_id=task)
+        # The hook's response is size-bounded; hosts that want structured steps read gate directly.
+        result["holds"] = [{k: v for k, v in h.items() if k != "steps"} for h in result["holds"]]
         pause_valid = False
         if t["work_state"] == "PAUSED":
             cp = t.get("checkpoint", {})
