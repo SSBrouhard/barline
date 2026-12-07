@@ -354,7 +354,7 @@ class RigorTests(unittest.TestCase):
         # The paused steps diagnose first and end by resuming, so clearing them clears both.
         self.assertTrue(holds["check-missing"]["next"].startswith("First clear paused"))
 
-    # fail_first is deferred to its own design; a contract naming it must not believe it ran.
+    # fail_first is shelved in favor of guidance; a contract naming it must not believe it ran.
     def test_fail_first_is_refused(self):
         c = self.contract()
         c["checks"]["test"]["fail_first"] = {"commit": "a" * 40, "paths": ["checks"]}
@@ -517,6 +517,7 @@ class RigorTests(unittest.TestCase):
         self.assertIn("## Report shape", text)
         self.assertNotIn("## Reviewed ordering", text)
         self.assertNotIn("## Operation readback", text)
+        self.assertNotIn("## Reviewing tests", text)
         self.assertNotIn("roles:", text)
 
     def test_reviewed_reviewer_brief(self):
@@ -524,6 +525,7 @@ class RigorTests(unittest.TestCase):
         text = self.brief("reviewer")
         self.assertIn("## Sorting findings", text)
         self.assertIn("## Reviewed ordering", text)
+        self.assertIn("## Reviewing tests", text)
         self.assertNotIn("## Report shape", text)
 
     def test_operation_brief(self):
