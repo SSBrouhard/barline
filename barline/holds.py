@@ -145,8 +145,13 @@ def holds_for(t: Task, task_id: str, now: Snapshot, latest: dict[str, CheckEvide
         holds.append(hold("unpushed", "fixed", push,
                           [do("push-head", "Push HEAD to its upstream branch (git push, or git push -u "
                               "REMOTE BRANCH to set one)")]))
+    unpassed_checks = [name for name in t["contract"]["checks"]
+                       if name not in latest or latest[name]["status"] != "PASS"]
     if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
-        holds.append(hold("scope-unassessed", "fixed", "Lead must assess the frozen acceptance bar on this exact tree",
+        scope_msg = "Lead must assess the frozen acceptance bar on this exact tree"
+        if unpassed_checks:
+            scope_msg += f" (waiting on checks: {', '.join(unpassed_checks)})"
+        holds.append(hold("scope-unassessed", "fixed", scope_msg,
                           [cli("assess", "--task", task_id, "--outcome", "met", "--evidence", ph("EVIDENCE"))]))
     if t.get("contract_conflicts"):
         holds.append(hold("contract-conflict", "soft", "Declared contract conflict",
@@ -192,7 +197,13 @@ def holds_for(t: Task, task_id: str, now: Snapshot, latest: dict[str, CheckEvide
                 h["steps"] = [[diagnose, *seq] for seq in h["steps"]]
     # When both hold, the paused steps already diagnose first and end by resuming, so they clear both.
     admission = next((c for c in ("paused", "hypotheses-exhausted") if c in codes), None)
-    check_prereq = next((h["code"] for h in holds if h["code"].startswith("check-") or h["code"] == "spin"), None)
+    # Tree-changing check holds (spin, check-failed) move the tree or reset spin_floor, so clearing one
+    # changes every other check hold; non-tree-changing holds keep the tree intact, so list each of them.
+    tree_changing_check = next((c for c in ("spin", "check-failed") if c in codes), None)
+    check_prereqs: list[Step] = (
+        [{"clear": tree_changing_check}] if tree_changing_check
+        else [{"clear": h["code"]} for h in holds if h["code"].startswith("check-")]
+    )
     for h in holds:
         if h["code"] == "spin" and "paused" in codes:
             # Already checkpointed; diagnose needs the task still paused, and resume would undo that.
@@ -206,11 +217,11 @@ def holds_for(t: Task, task_id: str, now: Snapshot, latest: dict[str, CheckEvide
                           for seq in h["steps"]]
         elif h["code"] == "scope-unassessed":
             if admission:
-                h["steps"] = [[{"clear": admission}, reread]] if (tree_changes or check_prereq) else [
+                h["steps"] = [[{"clear": admission}, reread]] if (tree_changes or check_prereqs) else [
                     [{"clear": admission}, *seq] for seq in h["steps"]]
-            elif check_prereq:
+            elif check_prereqs:
                 # assess --outcome met requires all contract checks to pass on the current tree first.
-                h["steps"] = [[{"clear": check_prereq}, reread]]
+                h["steps"] = [[*check_prereqs, reread]]
     for h in holds:
         h["next"] = render(h["steps"])
     return holds

@@ -8,6 +8,7 @@ import concurrent.futures
 import itertools
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import shutil
@@ -15,7 +16,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
@@ -70,7 +70,7 @@ def selected(files, wanted):
 
 def combinations():
     for values in itertools.product(*(VOCABULARY[k] for k in SELECTORS)):
-        yield dict(zip(SELECTORS, values))
+        yield dict(zip(SELECTORS, values, strict=True))
 
 
 def compose(files, wanted, goal, without=None):
@@ -306,8 +306,10 @@ def ab(args, files, scenarios):
         summary.append(row)
         lift = "n/a" if row["lift"] is None else f"{row['lift']:+.2f}"
         added = "n/a" if row["added_input_tokens"] is None else row["added_input_tokens"]
-        print(f"{row['scenario']:24} {row['file']:24} {'%d/%d' % tuple(row['with']):>5} "
-              f"{'%d/%d' % tuple(row['without']):>7} {lift:>5} {row['est_tokens']:>5} {added:>6}")
+        with_score = f"{row['with'][0]}/{row['with'][1]}"
+        without_score = f"{row['without'][0]}/{row['without'][1]}"
+        print(f"{row['scenario']:24} {row['file']:24} {with_score:>5} "
+              f"{without_score:>7} {lift:>5} {row['est_tokens']:>5} {added:>6}")
 
     errors = [r for r in results if "error" in r]
     cost = sum(r.get("cost_usd") or 0 for r in results)

@@ -19,9 +19,9 @@ suggested command, and the followed hold must change.
 Walks are deterministic for a given seed and run in parallel worker processes. A failure names the seed and the
 action trace; BARLINE_WALK_SEEDS=<seed> reruns one walk in process, where a debugger can follow it.
 """
+from collections import Counter
 import concurrent.futures
 import contextlib
-from collections import Counter
 import copy
 import io
 import itertools
@@ -46,8 +46,9 @@ for entry in (str(ROOT), str(HERE)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
-from barline import core  # noqa: E402
-import test_next_steps as next_steps  # noqa: E402
+import test_next_steps as next_steps
+
+from barline import core
 
 CLI = ROOT / "lean.py"
 REFUSED = 2
@@ -200,7 +201,7 @@ def contract_ok(c):
     if c["mode"] == "pr" and not {"repo-ci", "final-adversarial-review"} <= ext:
         return False
     if c.get("rigor") == "reviewed" and not ("independent-review" in ext or
-                                             c["mode"] == "pr" and "final-adversarial-review" in ext):
+                                             (c["mode"] == "pr" and "final-adversarial-review" in ext)):
         return False
     if c.get("deliverable") == "operation" and "operation-readback" not in ext:
         return False
@@ -279,7 +280,7 @@ class World:
         git(self.repo, "commit", "-qm", "fixture")
         self.tree = Tree(git(self.repo, "rev-parse", "HEAD").strip(), files, files, files)
         self.contents = {path: [text] for path, text in files.items()}
-        code, out, err = run_cli(self.state, "init")
+        code, _out, err = run_cli(self.state, "init")
         self.ok(code == 0, f"init failed: {err}")
 
     # ----- helpers -----
@@ -532,7 +533,7 @@ class World:
             t = s["tasks"][tid]
             self.eq([(e["check"], e["status"], bool(e.get("exit_failed"))) for e in t["evidence"]],
                     [(e["check"], e["status"], e["exit_failed"]) for e in m.evidence], f"{tid} evidence")
-            for me, le in zip(m.evidence, t["evidence"]):
+            for me, le in zip(m.evidence, t["evidence"], strict=True):
                 self.learn(me["key"], le["fingerprint"])
                 if me["after"] is None:
                     self.ok("after_fingerprint" not in le, f"{tid}: unexpected after_fingerprint")
@@ -540,7 +541,7 @@ class World:
                     self.learn(me["after"], le["after_fingerprint"])
             self.eq([(r["kind"], r["result"], r["head"], bool(r["verified_by"])) for r in t["external"]],
                     [(r["kind"], r["result"], r["head"], r["verified"]) for r in m.receipts], f"{tid} receipts")
-            for mr, lr in zip(m.receipts, t["external"]):
+            for mr, lr in zip(m.receipts, t["external"], strict=True):
                 self.learn(mr["key"], lr["fingerprint"])
             self.eq(t["work_state"], "PAUSED" if m.paused else "ACTIVE", f"{tid} work_state")
             self.eq(t["scope_outcome"], m.scope, f"{tid} scope_outcome")
@@ -605,7 +606,7 @@ class World:
     def follow_holds(self, label, tid=None):
         """Every alternative of every hold must be accepted by Barline and move the hold."""
         tid = tid or self.current
-        code, out, err = self.cli("gate", "--task", tid)
+        _code, out, _err = self.cli("gate", "--task", tid)
         listing = json.loads(out)["holds"]
         self.followed |= {h["code"] for h in listing}
         for index, hold in enumerate(listing):
@@ -619,7 +620,7 @@ class World:
                     self.coverage["followed:" + hold["code"]] += 1
                     if follower.left_task:
                         continue
-                    code, out = fx.call("gate", "--task", tid)
+                    _code, out = fx.call("gate", "--task", tid)
                     after = json.loads(out)
                     self.ok((after["validation"] == "PASS") == (not after["holds"]), f"{name}: unified gate")
                     same = [h for h in after["holds"] if (h["code"], h["message"], h["next"]) ==
@@ -791,7 +792,7 @@ class World:
         refused = bool(m.superseded_by) or not evidence.strip()
         if outcome == "met":
             refused = refused or not m.admitted() or not self.local_checks_pass(m)
-        code, out, err = self.cli("assess", "--task", tid, "--outcome", outcome, "--evidence", evidence)
+        code, _out, err = self.cli("assess", "--task", tid, "--outcome", outcome, "--evidence", evidence)
         what = f"assess {tid} {outcome}"
         self.expect(what, refused, code, err)
         if refused:
@@ -815,7 +816,7 @@ class World:
         else:
             desc = f"walk hypothesis {self.n()}"
         refused = bool(m.superseded_by) or desc in m.hypotheses
-        code, out, err = self.cli("hypothesis", "--task", tid, "--description", desc, "--result", result)
+        code, _out, err = self.cli("hypothesis", "--task", tid, "--description", desc, "--result", result)
         what = f"hypothesis {tid} {result}"
         self.expect(what, refused, code, err)
         if refused:
@@ -836,7 +837,7 @@ class World:
         else:
             variant, output = "new", self.root / f"cp-{self.n()}.tar.gz"
         refused = bool(m.superseded_by) or variant != "new"
-        code, out, err = self.cli("checkpoint", "--task", tid, "--output", output, "--next", f"walk next {self.n()}")
+        code, _out, err = self.cli("checkpoint", "--task", tid, "--output", output, "--next", f"walk next {self.n()}")
         what = f"checkpoint {tid} ({variant})"
         self.expect(what, refused, code, err)
         if refused:
@@ -849,7 +850,7 @@ class World:
         tid = tid or self.pick_task()
         m = self.tasks[tid]
         refused = bool(m.superseded_by) or not m.cp or not m.cp["archive_ok"]
-        code, out, err = self.cli("durable", "--task", tid, "--location", f"walk storage receipt {self.n()}")
+        code, _out, err = self.cli("durable", "--task", tid, "--location", f"walk storage receipt {self.n()}")
         what = f"durable {tid}"
         self.expect(what, refused, code, err)
         if refused:
@@ -864,7 +865,7 @@ class World:
         expect = self.fp_of[m.cp["key"]] if m.cp and honest else "v2:" + "0" * 64
         refused = (bool(m.superseded_by) or not m.paused or not m.cp["archive_ok"] or not honest or
                    m.cp["key"] != self.key() or not m.cp["durable"] or m.failed_hyp >= 2)
-        code, out, err = self.cli("resume", "--task", tid, "--expect", expect)
+        code, _out, err = self.cli("resume", "--task", tid, "--expect", expect)
         what = f"resume {tid}{'' if honest else ' (wrong fingerprint)'}"
         self.expect(what, refused, code, err)
         if refused:
@@ -880,7 +881,7 @@ class World:
         else:
             ev = f"walk causal evidence {self.n()}"
         refused = bool(m.superseded_by) or not m.paused or ev in m.diagnoses
-        code, out, err = self.cli("diagnose", "--task", tid, "--new-evidence", ev)
+        code, _out, err = self.cli("diagnose", "--task", tid, "--new-evidence", ev)
         what = f"diagnose {tid}"
         self.expect(what, refused, code, err)
         if refused:
@@ -930,7 +931,7 @@ class World:
         if verified:
             args += ["--verified-by", "walk verifier"]
         refused = bool(m.superseded_by) or kind not in kinds or not honest_head or bad_ref
-        code, out, err = self.cli(*args)
+        code, _out, err = self.cli(*args)
         what = f"receipt {tid} {kind} {result}{'' if verified else ' unverified'}"
         self.expect(what, refused, code, err)
         if refused:
@@ -981,7 +982,7 @@ class World:
         if duplicate:
             new = self.order[0]
         refused = (duplicate or bool(old.superseded_by) or not contract_ok(c) or not follow_ok(old.c, c))
-        code, out, err = self.start(new, c, follows=preceding)
+        code, _out, err = self.start(new, c, follows=preceding)
         what = f"start {new} --follows {preceding} ({variant}{', duplicate id' if duplicate else ''})"
         self.expect(what, refused, code, err)
         if refused:
@@ -1012,7 +1013,7 @@ class World:
             elif broken == "shell-string":
                 c["checks"][next(iter(c["checks"]))]["argv"] = "sh -c true"
         refused = broken is not None
-        code, out, err = self.start(tid, c)
+        code, _out, err = self.start(tid, c)
         what = f"start {tid} ({c['mode']}/{c['rigor']}/{c['deliverable']}{', ' + broken if broken else ''})"
         self.expect(what, refused, code, err)
         if refused:
@@ -1034,7 +1035,7 @@ class World:
     def a_query_missing(self):
         command = self.rng.choice(["status", "gate", "brief"])
         args = [command, "--task", "no-such-task"] + (["--role", "lead"] if command == "brief" else [])
-        code, out, err = self.readonly("missing-task", lambda: self.cli(*args))
+        code, _out, _err = self.readonly("missing-task", lambda: self.cli(*args))
         self.eq(code, REFUSED, f"{command} on a missing task")
         return f"{command} no-such-task -> refused"
 
@@ -1102,7 +1103,8 @@ class World:
         self.trace.append(f"  0 {self.a_start_task(initial=True)}")
         g = self.verify(fresh=False)
         follow_at = {self.profile["steps"] // 2}
-        for self.step_no in range(1, self.profile["steps"] + 1):
+        for step_no in range(1, self.profile["steps"] + 1):
+            self.step_no = step_no
             before = set(self.trees)
             if g["holds"] and self.rng.random() < 0.4:
                 desc = self.guided(g)
@@ -1113,7 +1115,7 @@ class World:
             unfollowed = {h["code"] for h in g["holds"]} - self.followed
             if self.step_no in follow_at:
                 self.follow_holds(f"step {self.step_no}")
-            elif unfollowed & RARE_HOLDS or unfollowed and self.follow_budget:
+            elif unfollowed & RARE_HOLDS or (unfollowed and self.follow_budget):
                 # A hold this walk has not followed yet: follow it while its state is at hand.
                 if not unfollowed & RARE_HOLDS:
                     self.follow_budget -= 1
@@ -1140,7 +1142,7 @@ def walk_profile(profile):
         world = World(test, root, profile, coverage)
         try:
             world.walk()
-        except Exception as exc:  # noqa: BLE001 - every failure is reported with its seed and trace
+        except Exception as exc:  # every failure is reported with its seed and trace
             return dict(coverage), failure_report(world, exc)
     return dict(coverage), None
 
@@ -1156,7 +1158,7 @@ class StateMachineWalkTests(unittest.TestCase):
     def run_walk(self, world, body):
         try:
             body()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise AssertionError(failure_report(world, exc)) from None
 
     def test_random_walks_match_the_model(self):
@@ -1172,7 +1174,7 @@ class StateMachineWalkTests(unittest.TestCase):
                     workers, mp_context=multiprocessing.get_context("spawn")) as pool:
                 results = list(pool.map(walk_profile, profiles))
         coverage = Counter()
-        for profile, (walk_coverage, failure) in zip(profiles, results):
+        for profile, (walk_coverage, failure) in zip(profiles, results, strict=True):
             coverage.update(walk_coverage)
             with self.subTest(seed=profile["seed"]):
                 if failure:
@@ -1202,8 +1204,7 @@ class StateMachineWalkTests(unittest.TestCase):
     def test_scope_hold_advances_when_two_checks_are_missing(self):
         """Smallest form of what the two-check walks (seeds 202, 505, 808) found.
 
-        scope-unassessed says "First clear check-missing; then Read the gate again". With two checks missing,
-        clearing one leaves the other, and the scope hold reads exactly as before, so its steps look inert."""
+        With two checks missing, scope-unassessed lists both prerequisites so following it runs both checks."""
         profile = dict(seed=2, mode="local", rigor="quick", deliverable="change",
                        checks=[("unit", None), ("lint", None)], steps=0, hang=False, task="two")
         w = self.world(profile, Counter())
@@ -1212,6 +1213,31 @@ class StateMachineWalkTests(unittest.TestCase):
             w.trace.append(f"  0 {w.a_start_task(initial=True)}")
             w.verify(fresh=False)
             w.follow_holds("fresh two-check task")
+
+        self.run_walk(w, script)
+
+    def test_scope_hold_advances_when_two_checks_fail_or_spin(self):
+        """Tree-changing check holds (check-failed, spin) move the tree or reset spin_floor for every check,
+        so scope-unassessed lists one prerequisite plus reread and advances cleanly without a vanished second hold."""
+        profile = dict(seed=3, mode="local", rigor="quick", deliverable="change",
+                       checks=[("unit", None), ("lint", None)], steps=0, hang=False, task="two")
+        w = self.world(profile, Counter())
+
+        def script():
+            w.trace.append(f"  0 {w.a_start_task(initial=True)}")
+            w.verify(fresh=False)
+            w.step_no += 1
+            w.trace.append(f"  1 {w.a_run('two', 'unit', 'fail')}")
+            w.step_no += 1
+            w.trace.append(f"  2 {w.a_run('two', 'lint', 'fail')}")
+            w.verify(fresh=False)
+            w.follow_holds("two failed checks")
+            w.step_no += 1
+            w.trace.append(f"  3 {w.a_run('two', 'unit', 'fail')}")
+            w.step_no += 1
+            w.trace.append(f"  4 {w.a_run('two', 'lint', 'fail')}")
+            w.verify(fresh=False)
+            w.follow_holds("two spun checks")
 
         self.run_walk(w, script)
 
