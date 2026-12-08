@@ -1,16 +1,23 @@
 """Role briefs assembled from the packaged guidance that matches a task contract."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from barline.contracts import deliverable, rigor
 from barline.errors import require
 from barline.ledger import semantic_task_bytes
 from barline.observation import observation_task
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from barline.ledger import StrPath
+
 
 SELECTORS = ("roles", "rigor", "deliverable", "mode")
 
 
-def guidance_sections():
+def guidance_sections() -> Iterator[tuple[str, dict[str, set[str]], str]]:
     """Packaged guidance: each file opens with selector lines, a blank line, then Markdown."""
     from importlib import resources
     folder = resources.files("barline").joinpath("guidance")
@@ -27,9 +34,9 @@ def guidance_sections():
         yield item.name, tags, body.strip()
 
 
-def brief(state, task, role):
+def brief(state: StrPath, task: str, role: str) -> str:
     """Read-only: the guidance that matches one task's contract and one role."""
-    with observation_task(state, task) as (path, raw, t, target, repos):
+    with observation_task(state, task) as (path, raw, t, _target, _repos):
         c = t["contract"]
         wanted = {"roles": role, "rigor": rigor(c), "deliverable": deliverable(c), "mode": c["mode"]}
         sections = [body for name, tags, body in guidance_sections()

@@ -2,31 +2,34 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any, cast
 
 from barline.errors import Denied, require
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from barline.shapes import CheckEvidence, CheckSpec, Contract, Task
 
 RIGOR_ORDER = ("quick", "standard", "reviewed")
-
-
 DELIVERABLES = ("change", "operation")
 
 
-def rigor(c):
+def rigor(c: Mapping[str, Any]) -> str:
     # Defaults are read, never written, so stored contracts stay byte-identical.
     return c.get("rigor", "standard")
 
 
-def deliverable(c):
+def deliverable(c: Mapping[str, Any]) -> str:
     return c.get("deliverable", "change")
 
 
-def contract(c):
+def contract(c: Any) -> Contract:
     # Collect every fault so one refusal names all of them instead of looping fix-retry.
     if not isinstance(c, dict):
         raise Denied("Contract must be a JSON object", ["Contract must be a JSON object"])
-    faults = []
-    def need(condition, message):
+    faults: list[str] = []
+    def need(condition: object, message: str) -> bool:
         if not condition:
             faults.append(message)
         return bool(condition)
@@ -53,7 +56,8 @@ def contract(c):
         need(c["rigor"] in RIGOR_ORDER, "Rigor must be quick, standard or reviewed")
     if "deliverable" in c:
         need(c["deliverable"] in DELIVERABLES, "Deliverable must be change or operation")
-    checks = c.get("checks")
+    # Raw JSON values: need() records a fault rather than narrowing the type.
+    checks: Any = c.get("checks")
     if "checks" in c and need(isinstance(checks, dict) and checks, "At least one real check required"):
         for name, check in checks.items():
             need(name.replace("-", "").replace("_", "").isalnum(), "Unsafe check name")
@@ -70,7 +74,7 @@ def contract(c):
                      f"Check {name}: repeat must be an integer from 1 to 100")
             # Refused rather than ignored, so no contract can believe this proof ran.
             need("fail_first" not in check, f"Check {name}: fail_first is not supported by this version")
-    external = c.get("required_external")
+    external: Any = c.get("required_external")
     if "required_external" in c and need(
             isinstance(external, list) and all(isinstance(k, str) and bool(k.strip()) for k in external),
             "External requirements must be a list of names"):
@@ -80,17 +84,17 @@ def contract(c):
         if c.get("rigor") == "reviewed":
             # In PR mode the required final adversarial review is that independent review.
             need("independent-review" in external or
-                 c.get("mode") == "pr" and "final-adversarial-review" in external,
+                 (c.get("mode") == "pr" and "final-adversarial-review" in external),
                  "Reviewed rigor requires independent-review in required_external")
         if c.get("deliverable") == "operation":
             need("operation-readback" in external,
                  "Operation deliverable requires operation-readback in required_external")
     if faults:
         raise Denied("; ".join(faults), faults)
-    return c
+    return cast("Contract", c)
 
 
-def contract_faults(c):
+def contract_faults(c: Any) -> list[str]:
     """Faults of a stored contract; one frozen by an older release may break rules it never knew."""
     try:
         contract(c)
@@ -99,7 +103,7 @@ def contract_faults(c):
     return []
 
 
-def legacy_shape(c):
+def legacy_shape(c: Any) -> None:
     """Validate a stored contract without this version's new rules, which gate reports as a hold."""
     require(isinstance(c, dict), "Invalid task contract")
     shape = {k: v for k, v in c.items() if k not in ("rigor", "deliverable")}
@@ -109,26 +113,26 @@ def legacy_shape(c):
     contract(shape)
 
 
-def admit_contract(t):
+def admit_contract(t: Task) -> None:
     faults = contract_faults(t["contract"])
     if faults:
         raise Denied("Stored contract is invalid for this version; continue in a linked task using "
                      "start --follows with a valid contract: " + "; ".join(faults), faults)
 
 
-def admit(task):
+def admit(task: Task) -> None:
     require(not task.get("superseded_by") and not task.get("contract_conflicts"),
             "Contract is conflicted or superseded; start a linked follow-up task")
     require(task["work_state"] == "ACTIVE", "Task is paused; inspect checkpoint before resuming")
     require(task["failed_hypotheses"] < 2, "Two failed repair hypotheses; diagnosis checkpoint required")
 
 
-def rank(c):
+def rank(c: Mapping[str, Any]) -> int:
     # An unknown stored rigor ranks highest, so a follow-up cannot use it to lower the bar.
     return RIGOR_ORDER.index(rigor(c)) if rigor(c) in RIGOR_ORDER else len(RIGOR_ORDER) - 1
 
 
-def proof_complete(check, e):
+def proof_complete(check: CheckSpec | Mapping[str, Any], e: CheckEvidence) -> bool:
     """A PASS for a check with repeat must carry every configured run; an older release recorded one."""
     if e["status"] != "PASS" or "repeat" not in check:
         return True
@@ -140,7 +144,7 @@ def proof_complete(check, e):
                 for r in runs))
 
 
-def failures_on(t, name, fingerprint):
+def failures_on(t: Task, name: str, fingerprint: str) -> int:
     # Failures before the latest diagnosis stay in history but no longer count toward spin.
     # A failing check that also mutated the tree still counts toward spin on its starting tree.
     return sum(1 for e in t["evidence"][t.get("spin_floor", 0):]

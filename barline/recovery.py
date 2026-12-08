@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Restore a trusted Barline checkpoint into a NEW directory. Python 3.10+, Git, POSIX."""
+from __future__ import annotations
+
 import argparse
 import copy
 import json
@@ -8,16 +10,23 @@ from pathlib import Path, PurePosixPath
 import shutil
 import sys
 import tarfile
+from typing import IO, TYPE_CHECKING, cast
 
 # Support the absolute script path embedded in checkpoint recovery guidance.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from barline.core import (
-    Denied, file_sha256, git, hash_stream, matches_saved_fingerprint, require, save,
-)
+from barline.errors import Denied, require
+from barline.fingerprint import file_sha256, git, hash_stream, matches_saved_fingerprint
+from barline.ledger import save
+
+if TYPE_CHECKING:
+    from barline.ledger import StrPath
+    from barline.shapes import JSONObject, Session
+
+MemberMap = dict[str, tarfile.TarInfo]
 
 
-def members(tar):
+def members(tar: tarfile.TarFile) -> MemberMap:
     """Validate before writing, including ancestors that could redirect extraction."""
     entries = {}
     roots = {"history.bundle", "state.json", "index.patch", "resume.md", "log-manifest.json"}
@@ -44,17 +53,18 @@ def members(tar):
     return entries
 
 
-def log_mapping(tar, entries, session):
+def log_mapping(tar: tarfile.TarFile, entries: MemberMap,
+                session: Session) -> list[tuple[tuple[str, int], str | None]]:
     expected = {(task_id, index): evidence for task_id, task in session["tasks"].items()
                 for index, evidence in enumerate(task["evidence"])}
     has_manifest = "log-manifest.json" in entries
     if has_manifest:
-        manifest = json.load(tar.extractfile(entries["log-manifest.json"]))
+        manifest = json.load(_extract(tar, entries["log-manifest.json"]))
         require(manifest.get("version") == 1, "Unsupported log manifest version")
         refs = manifest["references"]
     else:
         # Old archives used basenames and captured only the selected task's logs.
-        sources = {}
+        sources: dict[str, str] = {}
         refs = []
         for (task_id, index), evidence in expected.items():
             member = "logs/" + Path(evidence["log"]).name
@@ -64,7 +74,9 @@ def log_mapping(tar, entries, session):
                     "recover its original bytes separately. No evidence was invented")
             refs.append({"task": task_id, "evidence_index": index, "source": evidence["log"],
                          "availability": "available", "member": member})
-    mapped, seen, digests = [], set(), {}
+    mapped: list[tuple[tuple[str, int], str | None]] = []
+    seen: set[tuple[str, int]] = set()
+    digests: dict[str, str] = {}
     for ref in refs:
         key = (ref["task"], ref["evidence_index"])
         require(key in expected and key not in seen, "Invalid or repeated log manifest reference")
@@ -76,7 +88,7 @@ def log_mapping(tar, entries, session):
                     f"Missing regular log member: {member}")
             if has_manifest:
                 if member not in digests:
-                    with tar.extractfile(entries[member]) as stream:
+                    with _extract(tar, entries[member]) as stream:
                         digests[member] = hash_stream(stream)
                 require(digests[member] == ref["sha256"],
                         f"Archived log digest differs: {member}")
@@ -89,17 +101,22 @@ def log_mapping(tar, entries, session):
     return mapped
 
 
-def extract_member(tar, member, destination):
+def _extract(tar: tarfile.TarFile, member: tarfile.TarInfo) -> IO[bytes]:
+    """Open a member validated as a regular file by members()."""
+    return cast("IO[bytes]", tar.extractfile(member))
+
+
+def extract_member(tar: tarfile.TarFile, member: tarfile.TarInfo, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if member.issym():
         destination.symlink_to(member.linkname)
     else:
-        with tar.extractfile(member) as source, destination.open("xb") as target:
+        with _extract(tar, member) as source, destination.open("xb") as target:
             shutil.copyfileobj(source, target)
         destination.chmod(member.mode & 0o777)
 
 
-def restore(archive, destination, task_id):
+def restore(archive: StrPath, destination: StrPath, task_id: str) -> JSONObject:
     archive = Path(archive).resolve()
     destination = Path(destination).absolute()
     require(not os.path.lexists(destination), "Recovery destination already exists; use a NEW directory")
@@ -108,7 +125,7 @@ def restore(archive, destination, task_id):
     digest = file_sha256(archive)
     with tarfile.open(archive) as tar:
         entries = members(tar)
-        session = json.load(tar.extractfile(entries["state.json"]))
+        session = json.load(_extract(tar, entries["state.json"]))
         require(session.get("version") == 2, "Unsupported ledger version; preserve the archive unchanged")
         require(task_id in session["tasks"], "Selected task absent from checkpoint ledger")
         task = session["tasks"][task_id]
@@ -146,7 +163,7 @@ def restore(archive, destination, task_id):
                     child.unlink()
             for name, member in worktree.items():
                 extract_member(tar, member, repo / name)
-            patch = tar.extractfile(entries["index.patch"]).read()
+            patch = _extract(tar, entries["index.patch"]).read()
             if patch:
                 patch_path = destination / "index.patch"
                 patch_path.write_bytes(patch)
@@ -159,16 +176,16 @@ def restore(archive, destination, task_id):
             require(matches_saved_fingerprint(repo, saved["fingerprint"], readonly=True),
                     "Restored fingerprint differs; archive may lack files or this platform cannot restore identity")
             recovered = copy.deepcopy(session)
-            unavailable = []
-            for (tid, index), member in mapping:
+            unavailable: list[JSONObject] = []
+            for (tid, index), log_member in mapping:
                 evidence = recovered["tasks"][tid]["evidence"][index]
-                if member is None:
-                    member = f"unavailable-logs/{len(unavailable)}.log"
+                if log_member is None:
+                    log_member = f"unavailable-logs/{len(unavailable)}.log"
                     unavailable.append({"task": tid, "evidence_index": index,
                                         "creation_history": "unknown"})
-                elif not (destination / member).exists():
-                    extract_member(tar, entries[member], destination / member)
-                evidence["log"] = str(destination / member)
+                elif not (destination / log_member).exists():
+                    extract_member(tar, entries[log_member], destination / log_member)
+                evidence["log"] = str(destination / log_member)
             target = recovered["tasks"][task_id]
             # Historical checkout references intentionally remain historical.
             target["repo"] = str(repo)
@@ -189,7 +206,7 @@ def restore(archive, destination, task_id):
             raise
 
 
-def main():
+def main() -> int:
     from barline import __version__
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"barline-recover {__version__}")

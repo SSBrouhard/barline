@@ -13,27 +13,40 @@ import subprocess
 import sys
 import tarfile
 import time
+from typing import TYPE_CHECKING, Any, cast
 
+from barline.briefing import brief
 from barline.checkpointing import checkpoint
 from barline.contracts import (
-    RIGOR_ORDER, admit, admit_contract, contract, deliverable, rank, rigor,
+    RIGOR_ORDER,
+    admit,
+    admit_contract,
+    contract,
+    deliverable,
+    rank,
+    rigor,
 )
 from barline.errors import CheckpointPublished, Denied, require
 from barline.execution import split_execute
 from barline.fingerprint import GIT_ENV_ALLOW, GIT_SAFE_CFG, file_sha256, matches_saved_fingerprint, snapshot
 from barline.holds import archive_verified, gate
 from barline.ledger import locked, run_guard, save, valid_task_id
-from barline.briefing import brief
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from barline.ledger import StrPath
+    from barline.shapes import CheckSpec, Contract, JSONObject, Session, Snapshot, Task
 
 DESCRIPTION = "Barline task harness. Python 3.10+, Git, POSIX. No services or dependencies."
 
 
-def _command_value(text, prop=False):
+def _command_value(text: object, prop: bool = False) -> str:
     text = str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     return text.replace(":", "%3A").replace(",", "%2C") if prop else text
 
 
-def annotate(command, result):
+def annotate(command: str, result: Any) -> None:
     """In GitHub Actions, name each blocker as an error annotation so the run summary says why.
     Written to stderr, which the runner also reads, so stdout stays one JSON document."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
@@ -50,10 +63,10 @@ def annotate(command, result):
         print(f"::error title={_command_value(title, True)}::{_command_value(message)}", file=sys.stderr)
 
 
-def _parse_inline_checks(specs, timeout):
+def _parse_inline_checks(specs: Sequence[str], timeout: float) -> dict[str, CheckSpec]:
     require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
             "Check timeout must be a positive finite number")
-    checks = {}
+    checks: dict[str, CheckSpec] = {}
     for index, raw in enumerate(specs, 1):
         if re.match(r"^[A-Za-z0-9_-]+=", raw):
             name, cmd = raw.split("=", 1)
@@ -66,7 +79,7 @@ def _parse_inline_checks(specs, timeout):
     return checks
 
 
-def _load_start_contract(a):
+def _load_start_contract(a: argparse.Namespace) -> tuple[Contract, bool]:
     inline = bool(a.goal or a.check)
     if a.contract is not None and inline:
         raise Denied("Use either --contract or inline --goal/--check, not both")
@@ -101,7 +114,7 @@ def _load_start_contract(a):
     return contract(json.loads(raw)), False
 
 
-def parser():
+def parser() -> argparse.ArgumentParser:
     from barline import __version__
     shared_state = argparse.ArgumentParser(add_help=False)
     shared_state.add_argument("--state", default=argparse.SUPPRESS, type=Path,
@@ -141,17 +154,22 @@ def parser():
     for name, summary in task_commands.items():
         x = sp.add_parser(name, parents=[shared_state], help=summary)
         x.add_argument("--task", required=True)
-        if name == "run": x.add_argument("--check", required=True)
+        if name == "run":
+            x.add_argument("--check", required=True)
         if name == "assess":
             x.add_argument("--outcome", choices=("met", "not-met", "unknown", "conflict"), required=True)
             x.add_argument("--evidence", required=True)
         if name == "hypothesis":
             x.add_argument("--description", required=True)
             x.add_argument("--result", choices=("failed", "supported"), required=True)
-        if name in ("park", "checkpoint"): x.add_argument("--next", required=True)
-        if name == "checkpoint": x.add_argument("--output", required=True, type=Path)
-        if name == "durable": x.add_argument("--location", required=True)
-        if name == "resume": x.add_argument("--expect", required=True)
+        if name in ("park", "checkpoint"):
+            x.add_argument("--next", required=True)
+        if name == "checkpoint":
+            x.add_argument("--output", required=True, type=Path)
+        if name == "durable":
+            x.add_argument("--location", required=True)
+        if name == "resume":
+            x.add_argument("--expect", required=True)
         if name == "receipt":
             x.add_argument("--kind", required=True)
             x.add_argument("--reference", required=True)
@@ -167,7 +185,7 @@ def parser():
     return p
 
 
-def _ensure_outside_git(path):
+def _ensure_outside_git(path: StrPath) -> None:
     probe = Path(path).resolve().parent
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
@@ -181,13 +199,13 @@ def _ensure_outside_git(path):
             require(not Path(path).resolve().is_relative_to(top), "Session ledger must be outside repository")
 
 
-def _main_init(path):
+def _main_init(path: Path) -> tuple[Session, JSONObject]:
     require(not path.exists(), "Session already exists; preserve its history")
     _ensure_outside_git(path)
     return {"version": 2, "tasks": {}, "events": []}, {"session": str(path), "version": 2}
 
 
-def _read_session(state_path):
+def _read_session(state_path: StrPath) -> tuple[Path, Session]:
     path = Path(state_path).resolve()
     s = json.loads(path.read_bytes())
     require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
@@ -196,17 +214,17 @@ def _read_session(state_path):
     return path, s
 
 
-def _require_not_superseded(t):
+def _require_not_superseded(t: Task) -> None:
     require(not t.get("superseded_by"), "Contract superseded by task " + str(t.get("superseded_by")))
 
 
-def _local_checks_pass(t, snap):
+def _local_checks_pass(t: Task, snap: Snapshot) -> bool:
     current = gate(t, now=snap, task_id="TASK")
     local_failed = [name for name in current["failed"] if name in t["contract"]["checks"]]
     return not (current["missing"] or local_failed or current["blocked"] or current["inconclusive"])
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     p = parser()
     a = p.parse_args(argv)
     if a.state is None:
@@ -214,6 +232,7 @@ def main(argv=None):
         if not env_state:
             p.error("the following arguments are required: --state (or set BARLINE_STATE)")
         a.state = Path(env_state)
+    result: Any  # Each command prints its own JSON shape.
     if a.command == "observe":
         # Keep all traversal, JSON loading and Git work inside the bounded worker.
         sys.dont_write_bytecode = True
@@ -234,7 +253,7 @@ def main(argv=None):
             listing = []
             for tid, task in s["tasks"].items():
                 require(isinstance(task, dict), f"Invalid task record: {tid}")
-                c = task.get("contract", {}) if isinstance(task.get("contract"), dict) else {}
+                c: Mapping[str, Any] = task.get("contract", {}) if isinstance(task.get("contract"), dict) else {}
                 listing.append({
                     "task": tid,
                     "goal": c.get("goal"),
@@ -266,10 +285,10 @@ def main(argv=None):
             annotate("run", result)
             return 0 if result["status"] == "PASS" else 1
         # Compute Git snapshots outside the ledger lock (read-only so we never contend on .git/index.lock).
-        pre_snap = None
-        start_contract = None
+        pre_snap: Snapshot | None = None
+        start_contract: Contract | None = None
         auto_init = False
-        guard_ctx = contextlib.nullcontext()
+        guard_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
         if a.command == "start":
             start_contract, auto_init = _load_start_contract(a)
             if auto_init and not Path(a.state).resolve().exists():
@@ -302,7 +321,7 @@ def main(argv=None):
                     require(a.task not in s["tasks"], "Task already exists")
                     repo = a.repo.resolve()
                     require(not path.is_relative_to(repo), "Session ledger must be outside repository")
-                    c = start_contract
+                    c = cast("Contract", start_contract)  # Loaded above for every start.
                     preceding = None
                     if a.follows is not None:
                         require(a.follows in s["tasks"], "Preceding task does not exist")
@@ -354,16 +373,16 @@ def main(argv=None):
                             snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
                             require(_local_checks_pass(t, snap),
                                     "Run and pass all contract checks on this exact tree before assessing scope as met")
-                            t.update(scope_outcome=a.outcome, scope_evidence=a.evidence,
-                                     scope_fingerprint=snap["fingerprint"])
+                            t.update({"scope_outcome": a.outcome, "scope_evidence": a.evidence,
+                                      "scope_fingerprint": snap["fingerprint"]})
                             result = gate(t, now=snap, task_id=a.task)
                         elif a.outcome == "conflict":
                             t.setdefault("contract_conflicts", []).append({"evidence": a.evidence, "time": time.time()})
                             result = gate(t, task_id=a.task)
                         else:
                             snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
-                            t.update(scope_outcome=a.outcome, scope_evidence=a.evidence,
-                                     scope_fingerprint=snap["fingerprint"])
+                            t.update({"scope_outcome": a.outcome, "scope_evidence": a.evidence,
+                                      "scope_fingerprint": snap["fingerprint"]})
                             result = gate(t, now=snap, task_id=a.task)
                     elif a.command == "hypothesis":
                         desc = a.description.strip()
@@ -371,19 +390,21 @@ def main(argv=None):
                         require(desc not in [h["description"].strip() for h in t["hypotheses"]],
                                 "Hypothesis already recorded")
                         t["hypotheses"].append({"description": desc, "result": a.result})
-                        if a.result == "failed": t["failed_hypotheses"] += 1
+                        if a.result == "failed":
+                            t["failed_hypotheses"] += 1
                         result = {"failed_hypotheses": t["failed_hypotheses"]}
                     elif a.command == "park":
                         require(a.next.strip(), "Parked note required")
                         t["parked"].append(a.next)
                         result = {"parked": a.next}
-                    elif a.command == "checkpoint": result = checkpoint(s, t, a.output, a.next)
+                    elif a.command == "checkpoint":
+                        result = checkpoint(s, t, a.output, a.next)
                     elif a.command == "durable":
                         require("checkpoint" in t, "Task has no checkpoint")
                         require(a.location.strip(), "Persistent storage location receipt required")
                         cp = t["checkpoint"]
                         require(file_sha256(cp["path"]) == cp["sha256"], "Archive changed")
-                        cp.update(durability="operator-confirmed", location=a.location)
+                        cp.update({"durability": "operator-confirmed", "location": a.location})
                         result = cp
                     elif a.command == "resume":
                         require(t["work_state"] == "PAUSED", "Only paused work can resume")
@@ -418,9 +439,10 @@ def main(argv=None):
             print(json.dumps(result, indent=2))
             return 0
     except (Denied, OSError, ValueError, KeyError, TypeError, StopIteration, tarfile.TarError) as exc:
-        error = {"status": "BLOCKED", "reason": str(exc)}
-        if getattr(exc, "faults", None):
-            error["faults"] = exc.faults
+        error: JSONObject = {"status": "BLOCKED", "reason": str(exc)}
+        faults = getattr(exc, "faults", None)
+        if faults:
+            error["faults"] = faults
         if isinstance(exc, CheckpointPublished):
             error.update(archive=exc.archive, sha256=exc.sha256, ledger_publication="unconfirmed")
         print(json.dumps(error), file=sys.stderr)

@@ -6,8 +6,16 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+from typing import IO, TYPE_CHECKING
 
 from barline.errors import Denied, require
+
+if TYPE_CHECKING:
+    from _hashlib import HASH
+    from collections.abc import Callable, Iterable
+
+    from barline.ledger import StrPath
+    from barline.shapes import Snapshot
 
 
 GIT_ENV_ALLOW = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
@@ -27,7 +35,7 @@ GIT_SAFE_CFG = (
 GIT_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 
 
-def git(repo, *args, readonly=False, ok=(0,)):
+def git(repo: StrPath, *args: str, readonly: bool = False, ok: tuple[int, ...] = (0,)) -> bytes:
     # Strip repo-location, config-injection and external-diff env overrides;
     # observation must also skip Git's optional index refresh and locks.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_ENV_ALLOW}
@@ -40,19 +48,20 @@ def git(repo, *args, readonly=False, ok=(0,)):
     return p.stdout
 
 
-def hash_stream(stream):
+def hash_stream(stream: IO[bytes]) -> str:
     digest = hashlib.sha256()
     for block in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(block)
     return digest.hexdigest()
 
 
-def file_sha256(path):
+def file_sha256(path: StrPath) -> str:
     with open(path, "rb") as stream:
         return hash_stream(stream)
 
 
-def _snapshot_tree(repo, read_git, head, branch, names):
+def _snapshot_tree(repo: Path, read_git: Callable[..., bytes], head: str, branch: str,
+                   names: Iterable[bytes]) -> HASH:
     h = hashlib.sha256((head + "\0" + branch).encode())
     for raw in names:
         path = repo / os.fsdecode(raw)
@@ -72,10 +81,10 @@ def _snapshot_tree(repo, read_git, head, branch, names):
     return h
 
 
-def snapshot_v1(repo, readonly=False, legacy_diff=False):
+def snapshot_v1(repo: StrPath, readonly: bool = False, legacy_diff: bool = False) -> Snapshot:
     """Legacy unprefixed fingerprint for restoring pre-v0.5 checkpoint archives."""
     repo = Path(repo).resolve()
-    def read_git(*args, ok=(0,)):
+    def read_git(*args: str, ok: tuple[int, ...] = (0,)) -> bytes:
         return git(repo, *args, readonly=readonly, ok=ok)
     require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
             "Use the repository root")
@@ -92,7 +101,8 @@ def snapshot_v1(repo, readonly=False, legacy_diff=False):
             "status": status, "files": [os.fsdecode(x) for x in names]}
 
 
-def matches_saved_fingerprint(repo, saved_fp, now=None, readonly=True):
+def matches_saved_fingerprint(repo: StrPath, saved_fp: object, now: Snapshot | None = None,
+                              readonly: bool = True) -> bool:
     """Compare repo against a saved checkpoint fingerprint, supporting legacy unprefixed v1."""
     if not isinstance(saved_fp, str) or not saved_fp:
         return False
@@ -104,9 +114,9 @@ def matches_saved_fingerprint(repo, saved_fp, now=None, readonly=True):
     return snapshot_v1(repo, readonly=readonly, legacy_diff=True)["fingerprint"] == saved_fp
 
 
-def snapshot(repo, readonly=False):
+def snapshot(repo: StrPath, readonly: bool = False) -> Snapshot:
     repo = Path(repo).resolve()
-    def read_git(*args, ok=(0,)):
+    def read_git(*args: str, ok: tuple[int, ...] = (0,)) -> bytes:
         return git(repo, *args, readonly=readonly, ok=ok)
     require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
             "Use the repository root")
@@ -125,7 +135,7 @@ def snapshot(repo, readonly=False):
             "status": status, "files": [os.fsdecode(x) for x in names]}
 
 
-def unpushed(repo, now):
+def unpushed(repo: StrPath, now: Snapshot) -> str | None:
     """Why HEAD is not on its upstream branch, or None. Reads local refs only, never the network,
     so a push made without updating the remote-tracking ref still looks unpushed."""
     if now["head"] == "unborn":

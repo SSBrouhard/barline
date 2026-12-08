@@ -8,14 +8,22 @@ import signal
 import subprocess
 import sys
 import time
+from typing import IO, TYPE_CHECKING, Any
 
 from barline.contracts import admit, admit_contract, failures_on
 from barline.errors import Denied, require
 from barline.fingerprint import snapshot
 from barline.ledger import locked, logs_dir, run_guard, save
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import FrameType
 
-def group_alive(group):
+    from barline.ledger import StrPath
+    from barline.shapes import CheckEvidence, CheckStatus, RunRecord, Session, Task
+
+
+def group_alive(group: int) -> bool:
     try:
         os.killpg(group, 0)
     except ProcessLookupError:
@@ -25,7 +33,7 @@ def group_alive(group):
     return True
 
 
-def kill_group(group):
+def kill_group(group: int) -> None:
     try:
         os.killpg(group, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -35,7 +43,7 @@ def kill_group(group):
 _SPAWN_GUARD = {"active": False, "pending": False}
 
 
-def _handle_term(signum, frame):
+def _handle_term(signum: int, frame: FrameType | None) -> None:
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
     if _SPAWN_GUARD["active"]:
@@ -44,7 +52,9 @@ def _handle_term(signum, frame):
     raise KeyboardInterrupt
 
 
-def launch(argv, cwd, out, timeout, e, s, state_path, persist=None, fence_fd=None):
+def launch(argv: list[str], cwd: StrPath, out: IO[bytes], timeout: float, e: CheckEvidence | dict[str, Any],
+           s: Session | None, state_path: StrPath, persist: Callable[[], None] | None = None,
+           fence_fd: int | None = None) -> tuple[int | None, str]:
     """Run one owned process group; returns (exit code, interruption detail)."""
     deadline = time.monotonic() + timeout
     _SPAWN_GUARD["active"] = True
@@ -90,7 +100,7 @@ def launch(argv, cwd, out, timeout, e, s, state_path, persist=None, fence_fd=Non
         raise
 
 
-def execute(s, t, name, state_path, task_id="TASK"):
+def execute(s: Session, t: Task, name: str, state_path: StrPath, task_id: str = "TASK") -> CheckEvidence:
     admit(t)
     admit_contract(t)
     require(name in t["contract"]["checks"], "Command is outside frozen contract")
@@ -106,20 +116,22 @@ def execute(s, t, name, state_path, task_id="TASK"):
     logs = logs_dir(state_path)
     logs.mkdir(exist_ok=True)
     log = logs / (rid + ".log")
-    e = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
+    e: CheckEvidence = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
          "expected_exit": expected, "fingerprint": before["fingerprint"],
          "head": before["head"], "log": str(log),
          "detail": "Check started without a recorded completion; verify owned process before rerunning",
          "environment": {"python": sys.version.split()[0], "platform": sys.platform}, "time": time.time()}
     repeat = c.get("repeat", 1)
-    runs = [] if "repeat" in c else None
+    runs: list[RunRecord] | None = [] if "repeat" in c else None
     if runs is not None:
         e["runs"] = runs
     t["evidence"].append(e)
     s["events"].append({"event": "check-start", "id": rid, "check": name})
     # Persist uncertainty before launch so a killed lead cannot expose an older PASS.
     save(state_path, s)
-    rc, status, detail = None, "BLOCKED", ""
+    rc: int | None = None
+    status: CheckStatus = "BLOCKED"
+    detail = ""
     try:
         with log.open("wb") as out:
             for index in range(repeat):
@@ -127,7 +139,7 @@ def execute(s, t, name, state_path, task_id="TASK"):
                     out.write(f"== run {index + 1} of {repeat} ==\n".encode())
                     out.flush()
                     # Saved with the process group, so a killed lead still leaves this run on record.
-                    run_record = {"phase": "repeat", "exit_code": None,
+                    run_record: RunRecord = {"phase": "repeat", "exit_code": None,
                                   "detail": "Run started without a recorded completion"}
                     runs.append(run_record)
                 rc, detail = launch(c["argv"], t["repo"], out, timeout, e, s, state_path)
@@ -161,13 +173,13 @@ def execute(s, t, name, state_path, task_id="TASK"):
             if rc is not None and rc != expected:
                 e["exit_failed"] = True
             status, detail = "INCONCLUSIVE", f"Source could not be read after the check: {exc}"
-        e.update(status=status, exit_code=rc, detail=detail)
+        e.update({"status": status, "exit_code": rc, "detail": detail})
         s["events"].append({"event": "check-finish", "id": rid, "status": status})
         save(state_path, s)
     return e
 
 
-def split_execute(state_path, task_id, name):
+def split_execute(state_path: StrPath, task_id: str, name: str) -> CheckEvidence:
     """Run a check without holding the ledger lock across Git hashing or subprocess execution."""
     state_path = Path(state_path).resolve()
     s0 = json.loads(state_path.read_bytes())
@@ -205,33 +217,35 @@ def split_execute(state_path, task_id, name):
                         f"or checkpoint --task {task_id} and diagnose with new causal evidence")
                 rid = f"check-{len(s['events'])}"
                 log = logs / (rid + ".log")
-                e = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
+                e: CheckEvidence = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
                      "expected_exit": expected, "fingerprint": before["fingerprint"],
                      "head": before["head"], "log": str(log),
                      "detail": "Check started without a recorded completion; verify owned process before rerunning",
                      "environment": {"python": sys.version.split()[0], "platform": sys.platform}, "time": time.time()}
-                runs = [] if "repeat" in c else None
+                runs: list[RunRecord] | None = [] if "repeat" in c else None
                 if runs is not None:
                     e["runs"] = runs
                 t["evidence"].append(e)
                 s["events"].append({"event": "check-start", "id": rid, "check": name})
                 save(path, s)
 
-            def persist():
+            def persist() -> None:
                 with locked(state_path) as path:
                     fresh = json.loads(path.read_bytes())
                     rec = next(x for x in fresh["tasks"][task_id]["evidence"] if x.get("attempt_id") == rid)
                     rec.update(e)
                     save(path, fresh)
 
-            rc, status, detail = None, "BLOCKED", ""
+            rc: int | None = None
+            status: CheckStatus = "BLOCKED"
+            detail = ""
             try:
                 with log.open("wb") as out:
                     for index in range(repeat):
                         if runs is not None:
                             out.write(f"== run {index + 1} of {repeat} ==\n".encode())
                             out.flush()
-                            run_record = {"phase": "repeat", "exit_code": None,
+                            run_record: RunRecord = {"phase": "repeat", "exit_code": None,
                                           "detail": "Run started without a recorded completion"}
                             runs.append(run_record)
                         rc, detail = launch(c["argv"], repo, out, timeout, e, None, state_path,
@@ -269,7 +283,7 @@ def split_execute(state_path, task_id, name):
                     if rc is not None and rc != expected:
                         e["exit_failed"] = True
                     status, detail = "INCONCLUSIVE", f"Source could not be read after the check: {exc}"
-                e.update(status=status, exit_code=rc, detail=detail)
+                e.update({"status": status, "exit_code": rc, "detail": detail})
                 with locked(state_path, bound_ms=60000) as path:
                     fresh = json.loads(path.read_bytes())
                     rec = next(x for x in fresh["tasks"][task_id]["evidence"] if x.get("attempt_id") == rid)

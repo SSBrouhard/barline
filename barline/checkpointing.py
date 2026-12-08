@@ -11,20 +11,27 @@ import stat
 import sys
 import tarfile
 import tempfile
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from barline.errors import CheckpointPublished, Denied, require
 from barline.fingerprint import GIT_DIFF_FLAGS, file_sha256, git, hash_stream, snapshot
 from barline.holds import gate
 
+if TYPE_CHECKING:
+    from barline.ledger import StrPath
+    from barline.shapes import CheckpointResult, JSONObject, LogManifest, LogReference, Session, Task
 
-def checkpoint_logs(s, stage):
+
+def checkpoint_logs(s: Session, stage: Path) -> LogManifest:
     """Capture the embedded ledger's log closure, keeping physical aliases together."""
-    references, physical, members = [], {}, set()
+    references: list[JSONObject] = []
+    physical: dict[tuple[int, int], dict[str, str]] = {}
+    members: set[str] = set()
     finished = {e["id"] for e in s["events"] if e.get("event") == "check-finish"}
     for task_id, task in s["tasks"].items():
         for index, evidence in enumerate(task["evidence"]):
             source = Path(evidence["log"])
-            ref = {"task": task_id, "evidence_index": index, "source": str(source)}
+            ref: JSONObject = {"task": task_id, "evidence_index": index, "source": str(source)}
             try:
                 require(stat.S_ISREG(source.stat().st_mode), f"Check log is not a regular file: {source}")
                 with source.open("rb") as stream:
@@ -55,12 +62,12 @@ def checkpoint_logs(s, stage):
                 ref.update(availability="unavailable", creation_history="unknown",
                            reason="Unfinished attempt log absent; it may never have opened or may have been deleted")
             references.append(ref)
-    manifest = {"version": 1, "references": references}
+    manifest: LogManifest = {"version": 1, "references": cast("list[LogReference]", references)}
     (stage / "log-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 
-def checkpoint(s, t, output, note):
+def checkpoint(s: Session, t: Task, output: StrPath, note: str) -> CheckpointResult:
     require(isinstance(note, str) and bool(note.strip()), "Checkpoint next action required")
     output = Path(output).resolve()
     repo = Path(t["repo"]).resolve()
@@ -79,8 +86,8 @@ def checkpoint(s, t, output, note):
     staged = copy.deepcopy(s)
     task_id = next(key for key, value in s["tasks"].items() if value is t)
     target = staged["tasks"][task_id]
-    target.update(work_state="PAUSED", checkpoint_snapshot=current, next=note,
-                  checkpoint={"path": str(output), "durability": "unconfirmed"})
+    target.update({"work_state": "PAUSED", "checkpoint_snapshot": current, "next": note,
+                   "checkpoint": {"path": str(output), "durability": "unconfirmed"}})
     output.parent.mkdir(parents=True, exist_ok=True)
     published, digest = False, None
     try:
@@ -122,10 +129,11 @@ def checkpoint(s, t, output, note):
                     for name in current["files"]:
                         p = repo / name
                         if p.exists() or p.is_symlink():
-                            def regular_payload(info):
+                            # tar.add calls the filter before the loop rebinds p.
+                            def regular_payload(info: tarfile.TarInfo) -> tarfile.TarInfo:
                                 # Inode sharing is outside snapshot identity; store regular bytes.
                                 if info.islnk():
-                                    info.type, info.linkname, info.size = tarfile.REGTYPE, "", p.stat().st_size
+                                    info.type, info.linkname, info.size = tarfile.REGTYPE, "", p.stat().st_size  # noqa: B023
                                 return info
                             tar.add(p, arcname="worktree/" + name, recursive=False, filter=regular_payload)
                 require(snapshot(repo)["fingerprint"] == current["fingerprint"], "Source changed while archiving; retry")
@@ -136,7 +144,8 @@ def checkpoint(s, t, output, note):
                         if ref["availability"] == "available":
                             member = ref["member"]
                             if member not in digests:
-                                with tar.extractfile(member) as stream:
+                                # The member was just archived from a regular staged file.
+                                with cast("IO[bytes]", tar.extractfile(member)) as stream:
                                     digests[member] = hash_stream(stream)
                             require(digests[member] == ref["sha256"], "Archived log digest differs")
                 os.replace(tmp, output)
@@ -150,6 +159,7 @@ def checkpoint(s, t, output, note):
             raise CheckpointPublished(output, digest, exc) from exc
         raise
     target["checkpoint"]["sha256"] = digest
-    t.clear()
+    # Replace the caller's task record in place, so its session sees the paused task.
+    cast("dict[str, Any]", t).clear()
     t.update(target)
     return {"archive": str(output), "sha256": digest, "durability": "unconfirmed", "work_state": "PAUSED"}

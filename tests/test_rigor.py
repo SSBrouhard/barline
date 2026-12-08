@@ -6,12 +6,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import time
-from unittest import mock
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 # Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
 # so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
@@ -23,7 +23,7 @@ SPEC = importlib.util.spec_from_file_location("barline_core_rigor", ROOT / "barl
 CORE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CORE)
 # core.py re-exports; patch collaborators where execution looks them up.
-from barline import execution as EXECUTION  # noqa: E402
+from barline import execution as EXECUTION
 
 
 class RigorTests(unittest.TestCase):
@@ -161,7 +161,7 @@ class RigorTests(unittest.TestCase):
     def test_conflict_is_a_soft_hold_pointing_to_a_successor(self):
         self.start(self.contract())
         self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "contract-conflict"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "contract-conflict")
         self.assertEqual(hold["kind"], "soft")
         self.assertIn("start --task NEW --follows one", hold["next"])
 
@@ -169,7 +169,7 @@ class RigorTests(unittest.TestCase):
         self.start(self.contract())
         for n in ("first cause", "second cause"):
             self.call("hypothesis", "--task", "one", "--description", n, "--result", "failed")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "hypotheses-exhausted"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "hypotheses-exhausted")
         self.assertEqual(hold["kind"], "soft")
         self.assertIn("diagnose --task one", hold["next"])
 
@@ -209,7 +209,7 @@ class RigorTests(unittest.TestCase):
         error = self.run_check(code=2)
         self.assertIn("failed twice on this exact tree", error["reason"])
         self.assertEqual(marker.read_text(), "xx")
-        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        spin = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin")
         self.assertEqual(spin["kind"], "soft")
         (self.repo / "source.txt").write_text("changed\n")
         self.run_check(code=1)
@@ -309,7 +309,7 @@ class RigorTests(unittest.TestCase):
     def test_paused_task_steps_name_the_admission_hold_first(self):
         self.start(self.contract())
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "check-missing"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "check-missing")
         self.assertTrue(hold["next"].startswith("First clear paused"), hold["next"])
 
     def test_non_object_contract_reports_faults(self):
@@ -482,7 +482,7 @@ class RigorTests(unittest.TestCase):
         self.run_check(code=1)
         self.run_check(code=1)
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "diagnose spin")
-        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        spin = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin")
         self.assertTrue(spin["next"].startswith("diagnose --task one"), spin["next"])
         self.call("diagnose", "--task", "one", "--new-evidence", "fixture reproducer shows a new cause")
         self.assertNotIn("spin", [h["code"] for h in self.call("gate", "--task", "one", code=1)["holds"]])
@@ -515,7 +515,7 @@ class RigorTests(unittest.TestCase):
         self.start(self.contract())
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
         (self.repo / "source.txt").write_text("moved\n")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "paused"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "paused")
         self.assertTrue(hold["next"].startswith("Restore the checkpoint tree"), hold["next"])
 
     # R10, R11: briefs carry only matching guidance and never write the ledger.
@@ -768,7 +768,7 @@ class RigorTests(unittest.TestCase):
         holds = json.loads(gate.stdout)["holds"]
         lines = gate.stderr.splitlines()
         self.assertEqual(len(lines), len(holds))
-        for line, h in zip(lines, holds):
+        for line, h in zip(lines, holds, strict=True):
             self.assertTrue(line.startswith(f"::error title=Barline {h['code']}::{h['message']}. Next: "), line)
         quiet = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
         self.assertEqual(cli("gate", "--task", "fix", env=quiet).stderr, "")

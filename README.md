@@ -113,7 +113,7 @@ For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/
 - [T3 guide](https://github.com/SSBrouhard/barline/blob/main/examples/t3/README.md) and [npm contract example](https://github.com/SSBrouhard/barline/blob/main/examples/contracts/npm.json)
 - [Building and publishing](https://github.com/SSBrouhard/barline/blob/main/docs/releasing.md)
 
-From a source checkout, run the suite with `python3 -B -m unittest discover -s tests -v`. CI runs it on macOS and Linux with Python 3.10 and 3.14 and verifies installed distributions.
+From a source checkout, run the suite with `python3 -B -m unittest discover -s tests -v`. CI runs it on macOS and Linux with Python 3.10 and 3.14 and verifies installed distributions. To lint and type-check, install the development tools into a virtual environment with `python3 -m pip install --group dev` (pip 25.1 or newer), then run `ruff check` and `mypy`; CI runs both, and mypy checks against Python 3.10. The runtime itself has no dependencies.
 
 ## Limits
 

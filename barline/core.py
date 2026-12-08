@@ -17,9 +17,9 @@ import os
 from pathlib import Path
 import random
 import re
-import signal
-import shutil
 import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -34,24 +34,65 @@ if __package__ in (None, ""):
 from barline.briefing import SELECTORS, brief, guidance_sections
 from barline.checkpointing import checkpoint, checkpoint_logs
 from barline.commands import (
-    _command_value, _ensure_outside_git, _load_start_contract, _local_checks_pass, _main_init,
-    _parse_inline_checks, _read_session, _require_not_superseded, annotate, main, parser,
+    _command_value,
+    _ensure_outside_git,
+    _load_start_contract,
+    _local_checks_pass,
+    _main_init,
+    _parse_inline_checks,
+    _read_session,
+    _require_not_superseded,
+    annotate,
+    main,
+    parser,
 )
 from barline.contracts import (
-    DELIVERABLES, RIGOR_ORDER, admit, admit_contract, contract, contract_faults, deliverable,
-    failures_on, legacy_shape, proof_complete, rank, rigor,
+    DELIVERABLES,
+    RIGOR_ORDER,
+    admit,
+    admit_contract,
+    contract,
+    contract_faults,
+    deliverable,
+    failures_on,
+    legacy_shape,
+    proof_complete,
+    rank,
+    rigor,
 )
 from barline.errors import CheckpointPublished, Denied, require
 from barline.execution import (
-    _SPAWN_GUARD, _handle_term, execute, group_alive, kill_group, launch, split_execute,
+    _SPAWN_GUARD,
+    _handle_term,
+    execute,
+    group_alive,
+    kill_group,
+    launch,
+    split_execute,
 )
 from barline.fingerprint import (
-    GIT_DIFF_FLAGS, GIT_ENV_ALLOW, GIT_SAFE_CFG, _snapshot_tree, file_sha256, git, hash_stream,
-    matches_saved_fingerprint, snapshot, snapshot_v1, unpushed,
+    GIT_DIFF_FLAGS,
+    GIT_ENV_ALLOW,
+    GIT_SAFE_CFG,
+    _snapshot_tree,
+    file_sha256,
+    git,
+    hash_stream,
+    matches_saved_fingerprint,
+    snapshot,
+    snapshot_v1,
+    unpushed,
 )
 from barline.holds import archive_verified, cli, do, gate, holds_for, ph, render
 from barline.ledger import (
-    _flock, locked, logs_dir, run_guard, run_lock_path, save, semantic_task_bytes, valid_task_id,
+    _flock,
+    locked,
+    logs_dir,
+    run_guard,
+    run_lock_path,
+    save,
+    semantic_task_bytes,
+    valid_task_id,
 )
 from barline.observation import observation_task, observe, task_identity
 

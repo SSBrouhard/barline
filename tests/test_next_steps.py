@@ -5,10 +5,10 @@ follows one and is refused, or ends where it started, loses turns. This test bui
 combinations listed in SCENARIOS, follows every alternative of every hold from a fresh copy of
 that state, and fails when Barline refuses a suggested command or the followed hold is unchanged.
 """
-import os
 import importlib.util
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -443,7 +443,7 @@ class NextStepTests(unittest.TestCase):
     def test_external_steps_record_the_result_actually_read(self):
         f = self.build(external_failed)
         follower = Follower(f, self, "external still failing", source_result="FAIL")
-        hold = [h for h in follower.holds() if h["code"] == "external-failed"][0]
+        hold = next(h for h in follower.holds() if h["code"] == "external-failed")
         follower.follow(hold["steps"][0])
         gate = json.loads(f.call("gate", "--task", f.task)[1])
         self.assertNotEqual(gate["validation"], "PASS")
@@ -452,7 +452,7 @@ class NextStepTests(unittest.TestCase):
     def test_spin_recovery_keeps_process_cleanup(self):
         for scenario in (exhausted_spun_blocked, paused_spun_blocked):
             f = self.build(scenario)
-            spin = [h for h in Follower(f, self, scenario.__name__).holds() if h["code"] == "spin"][0]
+            spin = next(h for h in Follower(f, self, scenario.__name__).holds() if h["code"] == "spin")
             for seq in spin["steps"]:
                 self.assertEqual(seq[0].get("do"), "clean-up-process", f"{scenario.__name__}: {spin['next']}")
 

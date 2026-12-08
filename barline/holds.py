@@ -2,17 +2,35 @@
 from __future__ import annotations
 
 import shlex
+from typing import TYPE_CHECKING
 
 from barline.contracts import contract_faults, failures_on, proof_complete
 from barline.fingerprint import file_sha256, matches_saved_fingerprint, snapshot, unpushed
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping, Sequence
 
-def ph(name):
+    from barline.shapes import (
+        CheckEvidence,
+        CheckStatus,
+        CliStep,
+        DoStep,
+        GateResult,
+        Hold,
+        HoldKind,
+        Placeholder,
+        Snapshot,
+        Step,
+        Task,
+    )
+
+
+def ph(name: str) -> Placeholder:
     """A placeholder argument the agent fills in, such as PATH or RESULT."""
     return {"ph": name}
 
 
-def cli(*parts):
+def cli(*parts: object) -> CliStep:
     """A Barline command as literal arguments plus marked placeholders, so no value is re-parsed."""
     argv = [p["ph"] if isinstance(p, dict) else str(p) for p in parts]
     fill = [i for i, p in enumerate(parts) if isinstance(p, dict)]
@@ -20,24 +38,25 @@ def cli(*parts):
             "argv": argv, "fill": fill}
 
 
-def do(action, text):
+def do(action: str, text: str) -> DoStep:
     """An action outside Barline, named by a stable key so hosts and tests can recognize it."""
     return {"do": action, "text": text}
 
 
-def render(steps):
+def render(steps: Iterable[Sequence[Step]]) -> str:
     """Prose for the structured steps: alternatives joined by "or", each an ordered sequence."""
-    def sequence(seq):
+    def sequence(seq: Sequence[Step]) -> str:
         out = ""
         for i, step in enumerate(seq):
             if i:
                 out += "; then " if "clear" in seq[i - 1] else ", then "
-            out += step.get("cli") or step.get("text") or f"First clear {step['clear']}"
+            fields: Mapping[str, object] = step
+            out += str(fields.get("cli") or fields.get("text") or f"First clear {fields['clear']}")
         return out
     return ", or ".join(sequence(seq) for seq in steps)
 
 
-def archive_verified(t):
+def archive_verified(t: Task) -> bool:
     cp = t.get("checkpoint", {})
     try:
         return bool(cp.get("sha256")) and file_sha256(cp["path"]) == cp["sha256"]
@@ -45,16 +64,18 @@ def archive_verified(t):
         return False
 
 
-def holds_for(t, task_id, now, latest, missing, external, invalid=(), push=None):
+def holds_for(t: Task, task_id: str, now: Snapshot, latest: dict[str, CheckEvidence],
+              missing: Iterable[str], external: Iterable[str], invalid: Sequence[str] = (),
+              push: str | None = None) -> list[Hold]:
     """Typed view of every blocker. Fixed holds clear only when the fact changes; soft holds
     clear only through the existing owner paths (start --follows, checkpoint plus diagnose).
     Each hold's steps are alternatives, each an ordered list; next is their prose."""
-    def hold(code, kind, message, *steps):
+    def hold(code: str, kind: HoldKind, message: str, *steps: Sequence[Step]) -> Hold:
         return {"code": code, "kind": kind, "message": message, "steps": [list(seq) for seq in steps]}
-    def run(name):
+    def run(name: str) -> CliStep:
         return cli("run", "--task", task_id, "--check", name)
     reread = do("reread-gate", "Read the gate again and follow its new steps")
-    def reopen(fingerprint):
+    def reopen(fingerprint: str | None) -> list[Step]:
         # The docs require the archive and latest ledger saved before durable, and the finalized ledger after.
         return [do("preserve-archive", "Save the checkpoint archive and the latest session ledger "
                    "to authorized durable storage"),
@@ -64,21 +85,21 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=(), push=None)
     checkpoint = cli("checkpoint", "--task", task_id, "--output", ph("PATH"), "--next", ph("NOTE"))
     diagnose = cli("diagnose", "--task", task_id, "--new-evidence", ph("NEW"))
     # Diagnosis needs a paused task, so recovery from an active task ends by resuming the tree it checkpointed.
-    recover = [checkpoint, diagnose, *reopen(now["fingerprint"])]
-    spin_first = {}
-    def spin(name, first=()):
-        h = hold("spin", "soft", f"Check {name} failed twice on this exact tree",
-                 [*first, do("change-tree", "Change the tree"), run(name)], [*first, *recover])
+    recover: list[Step] = [checkpoint, diagnose, *reopen(now["fingerprint"])]
+    spin_first: dict[int, list[Step]] = {}
+    def spin(name: str, first: Sequence[Step] = ()) -> Hold:
+        change: list[Step] = [*first, do("change-tree", "Change the tree"), run(name)]
+        h = hold("spin", "soft", f"Check {name} failed twice on this exact tree", change, [*first, *recover])
         spin_first[id(h)] = list(first)
         return h
-    def receipt(kind, head):
+    def receipt(kind: str, head: str | Placeholder) -> CliStep:
         return cli("receipt", "--task", task_id, "--kind", kind, "--reference", ph("URL"), "--head", head,
                    "--result", ph("RESULT"), "--verified-by", ph("SOURCE"))
-    def successor(why):
+    def successor(why: str) -> list[Step]:
         return [do("owner-authorization", f"Write NEW.json {why}, citing the owner's authorization in owner_request"),
                 cli("start", "--task", ph("NEW"), "--follows", task_id, "--repo", ph("REPO"),
                     "--contract", ph("NEW.json"))]
-    cleanup = {"BLOCKED": do("clean-up-process", "Verify and clean up its owned process"),
+    cleanup: dict[str, Step] = {"BLOCKED": do("clean-up-process", "Verify and clean up its owned process"),
                "INCONCLUSIVE": do("inspect-changes", "Inspect the changes")}
     # A check missing here may still be refused by run when this tree already failed it twice.
     holds = [spin(name) if failures_on(t, name, now["fingerprint"]) >= 2 else
@@ -105,7 +126,7 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=(), push=None)
         receipt_now = r if (r and r["head"] == now["head"] and r.get("fingerprint") == now["fingerprint"]) else None
         # Hosted CI sees only committed work, so a dirty tree is committed or cleaned before CI is consulted.
         ci_needs_clean = kind == "repo-ci" and now["dirty"]
-        new_ci = [do("commit-or-clean", "Commit or clean the tree"),
+        new_ci: list[Step] = [do("commit-or-clean", "Commit or clean the tree"),
                   do("consult-source", "Run CI on the new HEAD and read its result"), receipt(kind, ph("HEAD"))]
         if (ci_needs_clean and receipt_now and receipt_now["result"] == "PASS" and receipt_now.get("verified_by")):
             holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree", new_ci))
@@ -195,7 +216,7 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=(), push=None)
     return holds
 
 
-def gate(t, now=None, task_id="TASK"):
+def gate(t: Task, now: Snapshot | None = None, task_id: str = "TASK") -> GateResult:
     now = snapshot(t["repo"], readonly=True) if now is None else now
     # A newer attempt supersedes the old one even if its source no longer matches.
     attempts = {e["check"]: e for e in t["evidence"]}
@@ -244,7 +265,7 @@ def gate(t, now=None, task_id="TASK"):
     if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
         reasons.append("Lead must assess the frozen acceptance bar on this exact tree")
     holds = holds_for(t, task_id, now, latest, missing, external, invalid, push)
-    status = ("FAIL" if failed else
+    status: CheckStatus = ("FAIL" if failed else
               "BLOCKED" if blocked or external or contract_blocked or admission_blocked else
               "INCONCLUSIVE" if missing or reasons or inconclusive or holds else "PASS")
     return {"validation": status, "scope": t["scope_outcome"], "work_state": t["work_state"],

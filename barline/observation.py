@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 from barline.contracts import legacy_shape
 from barline.errors import require
@@ -13,9 +14,16 @@ from barline.fingerprint import file_sha256, matches_saved_fingerprint, snapshot
 from barline.holds import gate
 from barline.ledger import _flock, semantic_task_bytes
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from barline.ledger import StrPath
+    from barline.shapes import JSONObject, Task
+
 
 @contextlib.contextmanager
-def observation_task(state, task, repo=None):
+def observation_task(state: StrPath, task: str,
+                     repo: StrPath | None = None) -> Iterator[tuple[Path, bytes, Task, Path, list[str]]]:
     """Validate exact task identity under its existing read-only ledger lock."""
     path = Path(state).resolve()
     # No mkdir, append-open or save: absence of the existing lock is unavailable.
@@ -37,7 +45,7 @@ def observation_task(state, task, repo=None):
             "Invalid task state")
     require(type(t["evidence"]) is list and type(t["external"]) is list, "Invalid evidence records")
     require(type(t.get("contract_conflicts", [])) is list and
-            ("superseded_by" not in t or isinstance(t["superseded_by"], str) and bool(t["superseded_by"])),
+            ("superseded_by" not in t or (isinstance(t["superseded_by"], str) and bool(t["superseded_by"]))),
             "Invalid task conflict or successor record")
     for evidence in t["evidence"]:
         require(evidence["check"] in t["contract"]["checks"] and
@@ -56,17 +64,18 @@ def observation_task(state, task, repo=None):
     yield path, raw, t, target, repos
 
 
-def task_identity(state, task, repo):
+def task_identity(state: StrPath, task: str, repo: StrPath | None) -> JSONObject:
     """No-write turn validation; no Git, source traversal or acceptance claim."""
-    with observation_task(state, task, repo) as (path, raw, t, target, repos):
+    with observation_task(state, task, repo) as (path, _raw, _t, target, repos):
         return {"task": task, "repo": str(target), "state": str(path), "repos": repos}
 
 
-def observe(state, task, repo=None):
+def observe(state: StrPath, task: str, repo: StrPath | None = None) -> JSONObject:
     """No-write observation. Call in a deadline-supervised process for hook use."""
     with observation_task(state, task, repo) as (path, raw, t, target, repos):
         before = snapshot(target, readonly=True)
-        result = gate(t, now=before, task_id=task)
+        # Observation extends the gate result with task identity, so it leaves the GateResult shape.
+        result = cast("JSONObject", gate(t, now=before, task_id=task))
         # The hook's response is size-bounded; hosts that want structured steps read gate directly.
         result["holds"] = [{k: v for k, v in h.items() if k != "steps"} for h in result["holds"]]
         pause_valid = False
