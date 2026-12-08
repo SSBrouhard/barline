@@ -170,7 +170,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(new["external"], [])
         self.call("init", code=2)
         self.assertEqual(self.call("gate", "--task", "one", code=1)["validation"], "BLOCKED")
-        self.call("assess", "--task", "two", "--outcome", "met", "--evidence", "New criteria observed")
+        self.call("assess", "--task", "two", "--outcome", "met", "--evidence", "New criteria observed", code=2)
         self.assertEqual(self.call("gate", "--task", "two", code=1)["missing"], ["test", "validation"])
         self.call("run", "--task", "two", "--check", "validation", code=1)
         self.assertEqual(self.call("gate", "--task", "two", code=1)["validation"], "FAIL")
@@ -253,8 +253,11 @@ class HarnessTests(unittest.TestCase):
     def test_source_mutating_check_cannot_pass(self):
         self.setup_task("from pathlib import Path; Path('source.txt').write_text('mutated')")
         self.assertEqual(self.run_check(code=1)["status"], "INCONCLUSIVE")
-        self.assess()
-        self.assertNotEqual(self.gate()["validation"], "PASS")
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "Fixture accepted", code=2)
+        result = self.gate()
+        self.assertNotEqual(result["validation"], "PASS")
+        self.assertEqual(result["inconclusive"], ["test"])
+        self.assertIn("check-inconclusive", [h["code"] for h in result["holds"]])
 
     def assert_latest_attempt_prevents_revival(self, script, expected_status, timeout=3):
         marker = self.root / "later-attempt"
@@ -272,7 +275,10 @@ class HarnessTests(unittest.TestCase):
         recorded = json.loads(self.state.read_text())
         result = self.gate()
         self.assertNotEqual(result["validation"], "PASS")
-        self.assertEqual(result["missing"], ["test"])
+        if expected_status == "INCONCLUSIVE":
+            self.assertEqual(result["inconclusive"], ["test"])
+        else:
+            self.assertEqual(result["missing"], ["test"])
         # Existing format-2 history is interpreted directly, without migration or rewriting evidence.
         observed = json.loads(self.state.read_text())
         self.assertEqual(observed["version"], 2)
@@ -312,7 +318,7 @@ class HarnessTests(unittest.TestCase):
     def test_inherited_failure_is_not_excused(self):
         self.setup_task("raise SystemExit(1)")
         self.assertEqual(self.run_check(code=1)["status"], "FAIL")
-        self.assess()
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "Fixture accepted", code=2)
         self.assertEqual(self.gate()["validation"], "FAIL")
 
     def test_blocked_runner_is_not_pass(self):
@@ -432,7 +438,7 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(result["status"], "BLOCKED")
             self.assertIn("interrupted", result["detail"])
             with self.assertRaises(ProcessLookupError): os.kill(group, 0)
-            self.assess()
+            self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "Fixture accepted", code=2)
             self.assertEqual(self.gate()["validation"], "BLOCKED")
         finally:
             if p.poll() is None:

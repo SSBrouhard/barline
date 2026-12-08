@@ -1,6 +1,6 @@
 """Every next step the gate suggests must be accepted by the command it names, and make progress.
 
-Intent source: PORT-375 and its review. Holds give the agent structured steps; an agent that
+Intent source: docs/reference.md ("Rigor, holds and proof"). Holds give the agent structured steps; an agent that
 follows one and is refused, or ends where it started, loses turns. This test builds the hold
 combinations listed in SCENARIOS, follows every alternative of every hold from a fresh copy of
 that state, and fails when Barline refuses a suggested command or the followed hold is unchanged.
@@ -142,11 +142,18 @@ def blocked(f):
 
 
 def inconclusive(f):
+    # Leave generated.txt on disk: gate must surface check-inconclusive on the mutated tree.
     fresh(f)
     f.transient("mutate")
     f.run()
     f.transient_path.unlink()
-    (f.repo / "generated.txt").unlink()
+
+
+def ready_to_assess(f):
+    # Local checks passing on current tree: scope-unassessed points directly to assess --outcome met.
+    f.behave("pass")
+    fresh(f)
+    f.run()
 
 
 def spun_then_blocked(f):
@@ -263,7 +270,8 @@ def awkward_names(f):
 
 
 SCENARIOS = [
-    (fresh, {"check-missing", "scope-unassessed"}), (failed_once, {"check-failed"}), (spun, {"spin"}),
+    (fresh, {"check-missing", "scope-unassessed"}), (ready_to_assess, {"scope-unassessed"}),
+    (failed_once, {"check-failed"}), (spun, {"spin"}),
     (blocked, {"check-blocked"}), (inconclusive, {"check-inconclusive"}), (spun_then_blocked, {"spin"}),
     (external_missing, {"external-missing"}), (external_failed, {"external-failed"}),
     (dirty_for_ci, {"dirty-for-ci"}), (pr_dirty_without_ci, {"external-missing"}),
