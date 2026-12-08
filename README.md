@@ -82,7 +82,7 @@ A newer failed check also stops an older pass from reviving if the file returns 
 
 ## Beyond the basics
 
-- **Quick-start local fixes.** For a fast local bug fix (`rigor=quick`, `mode=local`), skip writing a contract file with `barline --state /tmp/s.json start --task fix --repo . --goal 'Fix parser' --check test='python3 -B -m unittest'` (auto-initializes the ledger), or pass `--contract -` via stdin. Set `BARLINE_STATE` to omit `--state`, and inspect ledgers or hook bindings with `barline tasks` and `barline-hook list`.
+- **Quick-start local fixes.** For a fast local bug fix (`rigor=quick`, `mode=local`), skip writing a contract file with `barline --state /tmp/s.json start --task fix --repo . --goal 'Fix parser' --check test='python3 -B -m unittest'` (which auto-initializes `--state` if absent). Full contracts can also be piped via `--contract -` (after `init`). Set `BARLINE_STATE` to omit `--state`, and inspect ledgers or hook bindings with `barline tasks` and `barline-hook list`.
 - **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` says what to do.
 - **Rigor.** Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
 - **Role guidance.** `barline --state LEDGER brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.

@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import shutil
 import shlex
@@ -110,7 +111,7 @@ def _snapshot_tree(repo, read_git, head, branch, names):
     return h
 
 
-def snapshot_v1(repo, readonly=False):
+def snapshot_v1(repo, readonly=False, legacy_diff=False):
     """Legacy unprefixed fingerprint for restoring pre-v0.5 checkpoint archives."""
     repo = Path(repo).resolve()
     def read_git(*args, ok=(0,)):
@@ -123,9 +124,23 @@ def snapshot_v1(repo, readonly=False):
                                 "--exclude-standard").split(b"\0")) - {b""})
     h = _snapshot_tree(repo, read_git, head, branch, names)
     status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
-    h.update(read_git("diff", "--cached", "--binary", *GIT_DIFF_FLAGS, "HEAD"))
+    diff_args = ("diff", "--cached", "--binary", "HEAD") if legacy_diff else (
+        "diff", "--cached", "--binary", *GIT_DIFF_FLAGS, "HEAD")
+    h.update(read_git(*diff_args))
     return {"head": head, "branch": branch, "fingerprint": h.hexdigest(), "dirty": bool(status),
             "status": status, "files": [os.fsdecode(x) for x in names]}
+
+
+def matches_saved_fingerprint(repo, saved_fp, now=None, readonly=True):
+    """Compare repo against a saved checkpoint fingerprint, supporting legacy unprefixed v1."""
+    if not isinstance(saved_fp, str) or not saved_fp:
+        return False
+    if saved_fp.startswith("v2:"):
+        current = now if now is not None else snapshot(repo, readonly=readonly)
+        return current["fingerprint"] == saved_fp
+    if snapshot_v1(repo, readonly=readonly)["fingerprint"] == saved_fp:
+        return True
+    return snapshot_v1(repo, readonly=readonly, legacy_diff=True)["fingerprint"] == saved_fp
 
 
 def snapshot(repo, readonly=False):
@@ -482,7 +497,7 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
     if t["work_state"] == "PAUSED":
         saved = t.get("checkpoint_snapshot", {}).get("fingerprint")
         restore = []
-        if saved != now["fingerprint"]:
+        if not matches_saved_fingerprint(t["repo"], saved, now=now, readonly=True):
             # resume refuses a tree that differs from the checkpoint.
             restore = [do("restore-checkpoint-tree", f"Restore the checkpoint tree (fingerprint {saved})")]
             tree_changes = True
@@ -538,7 +553,7 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
 
 
 def gate(t, now=None, task_id="TASK"):
-    now = snapshot(t["repo"]) if now is None else now
+    now = snapshot(t["repo"], readonly=True) if now is None else now
     # A newer attempt supersedes the old one even if its source no longer matches.
     attempts = {e["check"]: e for e in t["evidence"]}
     latest = {
@@ -654,9 +669,10 @@ def observe(state, task, repo=None):
         pause_valid = False
         if t["work_state"] == "PAUSED":
             cp = t.get("checkpoint", {})
+            saved_fp = t.get("checkpoint_snapshot", {}).get("fingerprint")
             try:
                 pause_valid = bool(t.get("next", "").strip() and
-                    t.get("checkpoint_snapshot", {}).get("fingerprint") == before["fingerprint"] and
+                    matches_saved_fingerprint(target, saved_fp, now=before, readonly=True) and
                     cp.get("sha256") and file_sha256(cp["path"]) == cp["sha256"])
             except OSError:
                 # A broken archive prevents certifying pause, but the lead may
@@ -908,6 +924,8 @@ def split_execute(state_path, task_id, name):
                             break
                     if not detail:
                         status = "PASS" if rc == expected else "FAIL"
+            except Denied as exc:
+                detail = str(exc)
             except OSError as exc:
                 detail = str(exc)
             except KeyboardInterrupt:
@@ -1068,7 +1086,7 @@ def checkpoint(s, t, output, note):
                 if os.path.exists(tmp):
                     os.unlink(tmp)
         digest = file_sha256(output)
-    except (Denied, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+    except (Denied, OSError, ValueError, KeyError, TypeError, StopIteration, tarfile.TarError) as exc:
         if published:
             raise CheckpointPublished(output, digest, exc) from exc
         raise
@@ -1118,9 +1136,8 @@ def _parse_inline_checks(specs, timeout):
             "Check timeout must be a positive finite number")
     checks = {}
     for index, raw in enumerate(specs, 1):
-        if "=" in raw:
+        if re.match(r"^[A-Za-z0-9_-]+=", raw):
             name, cmd = raw.split("=", 1)
-            name = name.strip()
         else:
             name, cmd = ("check" if index == 1 else f"check-{index}"), raw
         require(name and name not in checks, f"Duplicate or empty check name: {name}")
@@ -1134,8 +1151,14 @@ def _load_start_contract(a):
     inline = bool(a.goal or a.check)
     if a.contract is not None and inline:
         raise Denied("Use either --contract or inline --goal/--check, not both")
+    if a.contract is not None and any(x is not None for x in (a.rigor, a.mode, a.timeout)):
+        raise Denied("--rigor, --mode and --timeout apply only to inline --goal/--check quick-start; "
+                     "set them inside the contract JSON")
     if inline:
-        require(a.rigor == "quick" and a.mode == "local",
+        chosen_rigor = a.rigor if a.rigor is not None else "quick"
+        chosen_mode = a.mode if a.mode is not None else "local"
+        chosen_timeout = a.timeout if a.timeout is not None else 120
+        require(chosen_rigor == "quick" and chosen_mode == "local",
                 "Inline quick-start contracts are only for rigor=quick and mode=local; "
                 "pass a full --contract JSON file for standard, reviewed, or pr tasks")
         require(a.goal and a.goal.strip(), "Inline quick-start requires --goal")
@@ -1151,7 +1174,7 @@ def _load_start_contract(a):
             "must_never": [],
             "non_goals": [],
             "policy_sources": ["inline quick contract"],
-            "checks": _parse_inline_checks(a.check, a.timeout),
+            "checks": _parse_inline_checks(a.check, chosen_timeout),
             "required_external": [],
         }), True
     require(a.contract is not None, "Pass --contract PATH (or - for stdin), or use inline --goal and --check")
@@ -1181,9 +1204,9 @@ def parser():
     start.add_argument("--follows", help="Preceding task replaced by this authorized material follow-up")
     start.add_argument("--goal", help="Inline quick-start goal (local/quick only; auto-initializes ledger)")
     start.add_argument("--check", action="append", help="Inline quick-start check NAME=CMD or CMD (repeatable)")
-    start.add_argument("--rigor", choices=RIGOR_ORDER, default="quick", help="Rigor for inline quick-start (quick only)")
-    start.add_argument("--mode", choices=("local", "pr"), default="local", help="Mode for inline quick-start (local only)")
-    start.add_argument("--timeout", type=float, default=120, help="Per-check timeout seconds for inline quick-start")
+    start.add_argument("--rigor", choices=RIGOR_ORDER, default=None, help="Rigor for inline quick-start (quick only)")
+    start.add_argument("--mode", choices=("local", "pr"), default=None, help="Mode for inline quick-start (local only)")
+    start.add_argument("--timeout", type=float, default=None, help="Per-check timeout seconds for inline quick-start (default 120)")
     for name in ("status", "gate", "run", "assess", "hypothesis", "park", "checkpoint", "durable", "resume", "receipt"):
         x = sp.add_parser(name, parents=[shared_state])
         x.add_argument("--task", required=True)
@@ -1279,7 +1302,8 @@ def main(argv=None):
             path, s = _read_session(a.state)
             listing = []
             for tid, task in s["tasks"].items():
-                c = task.get("contract", {}) if isinstance(task, dict) else {}
+                require(isinstance(task, dict), f"Invalid task record: {tid}")
+                c = task.get("contract", {}) if isinstance(task.get("contract"), dict) else {}
                 listing.append({
                     "task": tid,
                     "goal": c.get("goal"),
@@ -1308,7 +1332,7 @@ def main(argv=None):
             result = split_execute(a.state, a.task, a.check)
             print(json.dumps(result, indent=2))
             return 0 if result["status"] == "PASS" else 1
-        # Compute Git snapshots outside the ledger lock so concurrent tasks don't serialize on I/O.
+        # Compute Git snapshots outside the ledger lock (read-only so we never contend on .git/index.lock).
         pre_snap = None
         start_contract = None
         auto_init = False
@@ -1317,12 +1341,12 @@ def main(argv=None):
             start_contract, auto_init = _load_start_contract(a)
             if auto_init and not Path(a.state).resolve().exists():
                 _ensure_outside_git(a.state)
-            pre_snap = snapshot(a.repo.resolve())
+            pre_snap = snapshot(a.repo.resolve(), readonly=True)
         elif a.command in ("assess", "receipt", "resume"):
             _, s0 = _read_session(a.state)
             require(a.task in s0["tasks"], f"Task does not exist: {a.task}")
             if a.command != "assess" or a.outcome != "conflict":
-                pre_snap = snapshot(s0["tasks"][a.task]["repo"])
+                pre_snap = snapshot(s0["tasks"][a.task]["repo"], readonly=True)
         elif a.command in ("checkpoint", "diagnose"):
             path0, s0 = _read_session(a.state)
             require(a.task in s0["tasks"], f"Task does not exist: {a.task}")
@@ -1432,8 +1456,9 @@ def main(argv=None):
                         require(t["work_state"] == "PAUSED", "Only paused work can resume")
                         require("checkpoint" in t and archive_verified(t),
                                 "Verified checkpoint archive is missing or changed; recover it before resuming")
-                        snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
-                        require(a.expect == snap["fingerprint"] == t["checkpoint_snapshot"]["fingerprint"],
+                        snap = pre_snap if pre_snap is not None else snapshot(t["repo"], readonly=True)
+                        saved_fp = t["checkpoint_snapshot"]["fingerprint"]
+                        require(a.expect == saved_fp and matches_saved_fingerprint(t["repo"], saved_fp, now=snap, readonly=True),
                                 "Checkpoint tree differs; reconcile before resume")
                         require(t["checkpoint"]["durability"] == "operator-confirmed", "Persistent checkpoint receipt required")
                         require(t["failed_hypotheses"] < 2, "Diagnosis with new causal evidence required; history preserved")
@@ -1459,7 +1484,7 @@ def main(argv=None):
                 raise
             print(json.dumps(result, indent=2))
             return 0
-    except (Denied, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+    except (Denied, OSError, ValueError, KeyError, TypeError, StopIteration, tarfile.TarError) as exc:
         error = {"status": "BLOCKED", "reason": str(exc)}
         if getattr(exc, "faults", None):
             error["faults"] = exc.faults

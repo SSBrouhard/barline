@@ -1105,7 +1105,7 @@ class HarnessTests(unittest.TestCase):
         err_merge = self.call("checkpoint", "--task", "merge", "--output", self.root / "merge.tgz", "--next", "n", code=2)
         self.assertIn("merge conflicts", err_merge["reason"].lower())
 
-        # Legacy unprefixed v1 checkpoint archive still recovers via snapshot_v1.
+        # Legacy unprefixed v1 checkpoint archive still recovers, observes as valid pause, and resumes.
         v1_repo = self.root / "v1repo"
         v1_repo.mkdir()
         for args in (["init", "-q"], ["config", "user.email", "v@e.invalid"], ["config", "user.name", "V"]):
@@ -1131,6 +1131,41 @@ class HarnessTests(unittest.TestCase):
                             str(v1_arc), str(v1_dest), "--task", "legacy"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads(p.stdout)["fingerprint"], v1_fp)
+        v1_state = v1_dest / "state.json"
+        obs = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "observe", "--task", "legacy"], text=True))
+        self.assertTrue(obs["pause_valid"])
+        subprocess.check_call(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "durable", "--task", "legacy",
+             "--location", "fixture receipt"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "resume", "--task", "legacy",
+             "--expect", v1_fp], stdout=subprocess.DEVNULL)
+        subprocess.check_call(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "run", "--task", "legacy",
+             "--check", "test"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "assess", "--task", "legacy",
+             "--outcome", "met", "--evidence", "resumed and verified"], stdout=subprocess.DEVNULL)
+        resumed_gate = json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(CLI), "--state", str(v1_state), "gate", "--task", "legacy"], text=True))
+        self.assertEqual(resumed_gate["validation"], "PASS")
+
+        # ITA path with glob metacharacters restores via --literal-pathspecs.
+        glob_repo = self.root / "globrepo"
+        glob_repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "g@e.invalid"], ["config", "user.name", "G"]):
+            self.git(*args, repo=glob_repo)
+        (glob_repo / "base.txt").write_text("base\n")
+        self.git("add", ".", repo=glob_repo)
+        self.git("commit", "-qm", "init", repo=glob_repo)
+        (glob_repo / "app/[id]").mkdir(parents=True)
+        (glob_repo / "app/[id]/page.tsx").write_text("export default 1;\n")
+        self.git("--literal-pathspecs", "add", "-N", "--", "app/[id]/page.tsx", repo=glob_repo)
+        self.call("start", "--task", "globita", "--repo", glob_repo, "--contract", self.contract)
+        glob_arc = self.root / "glob.tgz"
+        self.call("checkpoint", "--task", "globita", "--output", glob_arc, "--next", "Recover glob ITA")
+        self.run_generated_recovery(glob_arc, self.root / "glob-recovered")
 
     def test_sigterm_and_sighup_terminate_check_group_and_record_finish(self):
         for sig in (signal.SIGTERM, signal.SIGHUP):

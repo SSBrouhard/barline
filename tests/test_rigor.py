@@ -687,6 +687,48 @@ class RigorTests(unittest.TestCase):
         listing2 = json.loads(subprocess.check_output([sys.executable, "-B", str(CLI), "tasks"], text=True, env=env))
         self.assertEqual([item["task"] for item in listing2["tasks"]], ["fix", "from-stdin"])
 
+        # Bare --check CMD containing '=' is not misparsed as NAME=CMD.
+        p_eq = subprocess.run([
+            sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+            "--task", "eq-check", "--repo", str(self.repo),
+            "--goal", "Handle = in command", "--check", f"{sys.executable} -c 'x=1; print(x)'",
+        ], capture_output=True, text=True)
+        self.assertEqual(p_eq.returncode, 0, p_eq.stdout + p_eq.stderr)
+        self.assertIn("check", json.loads(quick_state.read_text())["tasks"]["eq-check"]["contract"]["checks"])
+
+        # --rigor/--mode/--timeout with --contract are refused instead of silently ignored.
+        c_file = self.root / "explicit.json"
+        c_file.write_text(json.dumps(self.contract()))
+        p_mix = subprocess.run([
+            sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+            "--task", "mix", "--repo", str(self.repo), "--contract", str(c_file), "--rigor", "reviewed",
+        ], capture_output=True, text=True)
+        self.assertEqual(p_mix.returncode, 2)
+
+        # status/gate never refresh .git/index (readonly=True prevents index.lock races with running checks).
+        idx = self.repo / ".git" / "index"
+        (self.repo / "source.txt").touch()
+        idx_before = (idx.stat().st_mtime_ns, idx.read_bytes())
+        subprocess.check_call([sys.executable, "-B", str(CLI), "--state", str(quick_state),
+                               "status", "--task", "fix"], stdout=subprocess.DEVNULL)
+        self.assertEqual((idx.stat().st_mtime_ns, idx.read_bytes()), idx_before)
+
+        # `tasks` returns clean exit 2 JSON on non-dict task records.
+        corrupt_state = self.root / "corrupt-tasks.json"
+        corrupt_state.write_text(json.dumps({"version": 2, "tasks": {"bad": []}, "events": []}))
+        p_corrupt = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(corrupt_state), "tasks"],
+                                   capture_output=True, text=True)
+        self.assertEqual(p_corrupt.returncode, 2)
+        self.assertEqual(json.loads(p_corrupt.stderr)["status"], "BLOCKED")
+
+        # Importing barline stays lazy: importlib.metadata is not loaded until __version__ is read.
+        lazy_check = subprocess.check_output([
+            sys.executable, "-B", "-c",
+            f"import sys; sys.path.insert(0, {str(ROOT)!r}); import barline; "
+            "print('importlib.metadata' in sys.modules)"
+        ], text=True).strip()
+        self.assertEqual(lazy_check, "False")
+
 
 if __name__ == "__main__":
     unittest.main()
