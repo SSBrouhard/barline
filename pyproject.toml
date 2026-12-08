@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "barline"
-version = "0.5.0"
+version = "0.5.1"
 description = "Exact-tree check evidence and optional completion guards for coding agents"
 readme = "README.md"
 requires-python = ">=3.10"

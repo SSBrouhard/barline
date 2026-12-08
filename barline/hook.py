@@ -386,6 +386,20 @@ def command_dispatch(request):
     return dispatch(request)
 
 
+OPERATIONS_HELP = """operations:
+  install     Preview, or with --apply register, completion hooks for --client
+  doctor      Check the hook registration for --client
+  uninstall   Preview, or with --apply remove, this client's Barline hooks
+  enroll      Bind one native lead session to a task and ledger
+  unenroll    Retire a session enrollment, keeping its history
+  list        Show enrolled sessions in the bindings directory
+  handoff     Record an explicit non-completion handoff before ending a turn
+  native      Native hook entry point (called by the client, reads stdin)
+  shared      Internal shared protocol: one JSON request on stdin
+
+See docs/completion-hooks.md for setup and tested client versions."""
+
+
 class SafeParser(argparse.ArgumentParser):
     def error(self, message):
         raise ValueError(message)
@@ -456,9 +470,11 @@ def main(argv=None):
         sys.stdout.flush()
         return 0
     try:
-        parser = SafeParser(description=__doc__)
+        parser = SafeParser(description=__doc__, epilog=OPERATIONS_HELP,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
         parser.add_argument('--version', action='version', version=f'barline-hook {_VERSION}')
-        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_native_fast', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor', 'list'))
+        parser.add_argument('operation', metavar='operation', help='One of the operations listed below',
+                            choices=('shared', '_evaluate', '_normalize', '_native', '_native_fast', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor', 'list'))
         parser.add_argument('--timeout', type=float, default=5, help='Evaluator deadline, below native hook timeout')
         parser.add_argument('--client', choices=CLIENTS)
         parser.add_argument('--binding')

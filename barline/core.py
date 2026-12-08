@@ -1192,12 +1192,12 @@ def parser():
     p.add_argument("--state", default=None, type=Path,
                    help="One lead-owned session ledger OUTSIDE target repositories (or set BARLINE_STATE)")
     sp = p.add_subparsers(dest="command", required=True)
-    sp.add_parser("init", parents=[shared_state])
+    sp.add_parser("init", parents=[shared_state], help="Create an empty session ledger outside any checkout")
     sp.add_parser("tasks", parents=[shared_state], help="List tasks in a session ledger without writing")
     observation = sp.add_parser("observe", parents=[shared_state], help="Supervised read-only gate query; never saves the ledger")
     observation.add_argument("--task", required=True)
     observation.add_argument("--timeout", type=float, default=5)
-    start = sp.add_parser("start", parents=[shared_state])
+    start = sp.add_parser("start", parents=[shared_state], help="Start a task from a contract, or inline --goal and --check")
     start.add_argument("--repo", required=True, type=Path)
     start.add_argument("--contract", type=Path, help="Contract JSON path, or - to read from stdin")
     start.add_argument("--task", required=True)
@@ -1207,8 +1207,20 @@ def parser():
     start.add_argument("--rigor", choices=RIGOR_ORDER, default=None, help="Rigor for inline quick-start (quick only)")
     start.add_argument("--mode", choices=("local", "pr"), default=None, help="Mode for inline quick-start (local only)")
     start.add_argument("--timeout", type=float, default=None, help="Per-check timeout seconds for inline quick-start (default 120)")
-    for name in ("status", "gate", "run", "assess", "hypothesis", "park", "checkpoint", "durable", "resume", "receipt"):
-        x = sp.add_parser(name, parents=[shared_state])
+    task_commands = {
+        "status": "Read-only gate result for a task (always exits 0)",
+        "gate": "Read-only gate result; exits 0 only when no holds remain",
+        "run": "Run one contract check on the current tree and record the result",
+        "assess": "Record the lead's acceptance judgment on the current tree",
+        "hypothesis": "Record a repair hypothesis and whether it failed",
+        "park": "Record out-of-scope work for later",
+        "checkpoint": "Pause the task and archive the checkout, ledger and logs",
+        "durable": "Record where a checkpoint archive was persisted",
+        "resume": "Resume a paused task after verifying its fingerprint",
+        "receipt": "Record an external verification receipt (CI, review, readback)",
+    }
+    for name, summary in task_commands.items():
+        x = sp.add_parser(name, parents=[shared_state], help=summary)
         x.add_argument("--task", required=True)
         if name == "run": x.add_argument("--check", required=True)
         if name == "assess":
@@ -1230,7 +1242,7 @@ def parser():
     guidance = sp.add_parser("brief", parents=[shared_state], help="Read-only guidance for one task and role, for any host to pass on")
     guidance.add_argument("--task", required=True)
     guidance.add_argument("--role", choices=("lead", "child", "reviewer"), required=True)
-    diagnose = sp.add_parser("diagnose", parents=[shared_state])
+    diagnose = sp.add_parser("diagnose", parents=[shared_state], help="After a checkpoint, record new causal evidence that clears spin and exhausted-hypotheses holds")
     diagnose.add_argument("--task", required=True)
     diagnose.add_argument("--new-evidence", required=True)
     return p
