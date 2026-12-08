@@ -977,6 +977,153 @@ class HarnessTests(unittest.TestCase):
         self.call(*base, head, "--result", "FAIL")
         self.assertEqual(self.call("gate", "--task", "review", code=1)["validation"], "FAIL")
 
+    def test_v2_fingerprint_resists_hostile_git_env_and_config_hooks(self):
+        # Intent: snapshot() and checkpoint/recovery must ignore hostile GIT_* env vars
+        # and .git/config porcelain/hook settings (fsmonitor, diff.external, textconv, color, noprefix).
+        self.setup_task()
+        marker = self.root / "evil-ran"
+        evil = self.root / "evil.sh"
+        evil.write_text(f"#!/bin/sh\necho ran > {marker}\nexit 0\n")
+        evil.chmod(0o755)
+        (self.repo / ".gitattributes").write_text("*.bin diff=evil\n")
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\x02")
+        self.git("add", ".gitattributes", "blob.bin")
+        self.git("commit", "-qm", "add binary")
+        (self.repo / "source.txt").write_text("staged-a\n")
+        self.git("add", "source.txt")
+        (self.repo / "source.txt").write_text("worktree-same\n")
+        clean_fp = HARNESS.snapshot(self.repo, readonly=True)["fingerprint"]
+        self.assertTrue(clean_fp.startswith("v2:"))
+
+        # Hostile repo config must neither execute commands nor alter/hide fingerprints.
+        self.git("config", "core.fsmonitor", str(evil))
+        self.git("config", "diff.external", str(evil))
+        self.git("config", "diff.evil.textconv", str(evil))
+        self.git("config", "diff.noprefix", "true")
+        self.git("config", "color.diff", "always")
+        (self.repo / "blob.bin").write_bytes(b"\x00\x01\x03")
+        self.git("add", "blob.bin")
+        marker.unlink(missing_ok=True)
+        fp1 = HARNESS.snapshot(self.repo, readonly=True)["fingerprint"]
+        self.assertFalse(marker.exists(), "snapshot() executed repo-configured git hook/driver")
+        (self.repo / "source.txt").write_text("staged-b\n")
+        self.git("add", "source.txt")
+        (self.repo / "source.txt").write_text("worktree-same\n")
+        marker.unlink(missing_ok=True)
+        fp2 = HARNESS.snapshot(self.repo, readonly=True)["fingerprint"]
+        self.assertNotEqual(fp1, fp2, "diff.external hid staged index change")
+        self.assertFalse(marker.exists(), "snapshot() executed repo-configured git hook/driver")
+
+        # Checkpoint + recovery under diff.external, color.diff=always, diff.noprefix=true preserves staged index.
+        output = self.root / "hostile-cfg.tgz"
+        self.call("checkpoint", "--task", "one", "--output", output, "--next", "Recover")
+        dest = self.root / "hostile-recovery"
+        self.run_generated_recovery(output, dest)
+        self.assertEqual(self.git("show", ":source.txt", repo=dest / "repo"), b"staged-b\n")
+        self.assertEqual((dest / "repo/source.txt").read_text(), "worktree-same\n")
+        self.assertFalse(marker.exists())
+
+        # Hostile GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_EXTERNAL_DIFF / GIT_CONFIG_PARAMETERS env vars.
+        decoy = self.root / "decoy"
+        decoy.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "d@e.invalid"], ["config", "user.name", "Decoy"]):
+            self.git(*args, repo=decoy)
+        (decoy / "source.txt").write_text("decoy\n")
+        self.git("add", ".", repo=decoy)
+        self.git("commit", "-qm", "decoy", repo=decoy)
+        expected_head = self.git("rev-parse", "HEAD").decode().strip()
+        poisoned_env = dict(
+            os.environ,
+            GIT_DIR=str(decoy / ".git"),
+            GIT_WORK_TREE=str(self.repo),
+            GIT_INDEX_FILE=str(decoy / ".git/index"),
+            GIT_EXTERNAL_DIFF=str(evil),
+            GIT_CONFIG_PARAMETERS="'diff.noprefix=true'",
+        )
+        p = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(self.state), "status", "--task", "one"],
+                           capture_output=True, text=True, env=poisoned_env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        status = json.loads(p.stdout)
+        self.assertEqual(status["head"], expected_head)
+        self.assertEqual(status["fingerprint"], fp2)
+        self.assertFalse(marker.exists())
+
+    def test_v2_intent_to_add_unborn_repo_merge_conflict_and_legacy_v1_recovery(self):
+        # Intent-to-add changes fingerprint and round-trips through checkpoint/recovery.
+        self.setup_task()
+        (self.repo / "ita.txt").write_text("new file\n")
+        fp_untracked = HARNESS.snapshot(self.repo)["fingerprint"]
+        self.git("add", "-N", "ita.txt")
+        fp_ita = HARNESS.snapshot(self.repo)["fingerprint"]
+        self.assertNotEqual(fp_untracked, fp_ita)
+        output = self.root / "ita.tgz"
+        self.call("checkpoint", "--task", "one", "--output", output, "--next", "Resume ITA")
+        dest = self.root / "ita-recovery"
+        self.run_generated_recovery(output, dest)
+        self.assertEqual(HARNESS.snapshot(dest / "repo")["fingerprint"], fp_ita)
+
+        # Unborn repo (0 commits) snapshots cleanly, and checkpoint refuses it up front.
+        unborn = self.root / "unborn"
+        unborn.mkdir()
+        self.git("init", "-q", repo=unborn)
+        (unborn / "draft.txt").write_text("draft\n")
+        snap_unborn = HARNESS.snapshot(unborn)
+        self.assertEqual(snap_unborn["head"], "unborn")
+        self.assertTrue(snap_unborn["fingerprint"].startswith("v2:"))
+        self.call("start", "--task", "unborn", "--repo", unborn, "--contract", self.contract)
+        err = self.call("checkpoint", "--task", "unborn", "--output", self.root / "unborn.tgz", "--next", "n", code=2)
+        self.assertIn("no commits", err["reason"].lower())
+
+        # Checkpoint refused when output path lies inside another task's repo.
+        err_other = self.call("checkpoint", "--task", "one", "--output", unborn / "bad.tgz", "--next", "n", code=2)
+        self.assertIn("outside every task repository", err_other["reason"].lower())
+
+        # Merge conflict refused up front at checkpoint time.
+        conflict_repo = self.root / "conflict"
+        conflict_repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "c@e.invalid"], ["config", "user.name", "C"]):
+            self.git(*args, repo=conflict_repo)
+        (conflict_repo / "f.txt").write_text("base\n")
+        self.git("add", ".", repo=conflict_repo)
+        self.git("commit", "-qm", "base", repo=conflict_repo)
+        self.git("checkout", "-qb", "side", repo=conflict_repo)
+        (conflict_repo / "f.txt").write_text("side\n")
+        self.git("commit", "-qam", "side", repo=conflict_repo)
+        self.git("checkout", "-q", "-", repo=conflict_repo)
+        (conflict_repo / "f.txt").write_text("main\n")
+        self.git("commit", "-qam", "main", repo=conflict_repo)
+        subprocess.run(["git", "-C", str(conflict_repo), "merge", "side"], capture_output=True)
+        self.call("start", "--task", "merge", "--repo", conflict_repo, "--contract", self.contract)
+        err_merge = self.call("checkpoint", "--task", "merge", "--output", self.root / "merge.tgz", "--next", "n", code=2)
+        self.assertIn("merge conflicts", err_merge["reason"].lower())
+
+        # Legacy unprefixed v1 checkpoint archive still recovers via snapshot_v1.
+        v1_repo = self.root / "v1repo"
+        v1_repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "v@e.invalid"], ["config", "user.name", "V"]):
+            self.git(*args, repo=v1_repo)
+        (v1_repo / "a.txt").write_text("hello\n")
+        self.git("add", ".", repo=v1_repo)
+        self.git("commit", "-qm", "init", repo=v1_repo)
+        v1_fp = HARNESS.snapshot_v1(v1_repo)["fingerprint"]
+        self.assertFalse(v1_fp.startswith("v2:"))
+        self.call("start", "--task", "legacy", "--repo", v1_repo, "--contract", self.contract)
+        v2_arc = self.root / "v2.tgz"
+        self.call("checkpoint", "--task", "legacy", "--output", v2_arc, "--next", "Legacy test")
+        with tarfile.open(v2_arc) as tar:
+            embedded = json.load(tar.extractfile("state.json"))
+        embedded["tasks"]["legacy"]["checkpoint_snapshot"]["fingerprint"] = v1_fp
+        embedded["tasks"]["legacy"]["checkpoint_snapshot"].pop("ita", None)
+        raw_state = json.dumps(embedded, indent=2).encode()
+        info = tarfile.TarInfo("state.json")
+        info.size = len(raw_state)
+        v1_arc = self.rewritten_archive(v2_arc, self.root / "v1.tgz", ("state.json",), ((info, raw_state),))
+        v1_dest = self.root / "v1-recovered"
+        p = subprocess.run([sys.executable, "-B", str(CLI.with_name("recover.py")),
+                            str(v1_arc), str(v1_dest), "--task", "legacy"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(json.loads(p.stdout)["fingerprint"], v1_fp)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ import tarfile
 # Support the absolute script path embedded in checkpoint recovery guidance.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from barline.core import Denied, file_sha256, git, hash_stream, require, save, snapshot
+from barline.core import Denied, file_sha256, git, hash_stream, require, save, snapshot, snapshot_v1
 
 
 def members(tar):
@@ -149,7 +149,13 @@ def restore(archive, destination, task_id):
                 patch_path = destination / "index.patch"
                 patch_path.write_bytes(patch)
                 git(repo, "apply", "--cached", "--binary", str(patch_path))
-            require(snapshot(repo)["fingerprint"] == saved["fingerprint"],
+            ita = saved.get("ita", [])
+            require(isinstance(ita, list) and all(isinstance(name, str) and name in saved["files"] for name in ita),
+                    "Invalid intent-to-add snapshot record")
+            if ita:
+                git(repo, "add", "-N", "--", *ita)
+            verify = snapshot if str(saved["fingerprint"]).startswith("v2:") else snapshot_v1
+            require(verify(repo)["fingerprint"] == saved["fingerprint"],
                     "Restored fingerprint differs; archive may lack files or this platform cannot restore identity")
             recovered = copy.deepcopy(session)
             unavailable = []

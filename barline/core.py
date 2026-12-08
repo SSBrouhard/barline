@@ -63,43 +63,88 @@ def require(condition, message):
         raise Denied(message)
 
 
-def git(repo, *args, readonly=False):
-    # Observation must not perform Git's optional index refresh or take its locks.
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0") if readonly else None
-    p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
-    require(p.returncode == 0, p.stderr.decode(errors="replace").strip() or "Git failed")
+GIT_ENV_ALLOW = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
+GIT_SAFE_CFG = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.untrackedCache=false",
+    "-c", "core.trustctime=true",
+    "-c", "core.checkStat=default",
+    "-c", "core.filemode=true",
+    "-c", "core.symlinks=true",
+    "-c", "core.ignoreStat=false",
+)
+GIT_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
+
+
+def git(repo, *args, readonly=False, ok=(0,)):
+    # Strip repo-location, config-injection and external-diff env overrides;
+    # observation must also skip Git's optional index refresh and locks.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_ENV_ALLOW}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    if readonly:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    p = subprocess.run(["git", "-C", str(repo), *GIT_SAFE_CFG, *args], capture_output=True, env=env)
+    require(p.returncode in ok, p.stderr.decode(errors="replace").strip() or "Git failed")
     return p.stdout
 
 
-def snapshot(repo, readonly=False):
+def _snapshot_tree(repo, read_git, head, branch, names):
+    h = hashlib.sha256((head + "\0" + branch).encode())
+    for raw in names:
+        path = repo / os.fsdecode(raw)
+        h.update(len(raw).to_bytes(8, "big") + raw)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            digest, mode = hashlib.sha256(b"").digest(), "deleted"
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                digest, mode = hashlib.sha256(os.fsencode(os.readlink(path))).digest(), "link"
+            elif stat.S_ISREG(st.st_mode):
+                digest, mode = bytes.fromhex(file_sha256(path)), str(st.st_mode & 0o777)
+            else:
+                raise Denied("Submodules/special files need a repository-specific checkpoint adapter")
+        h.update(mode.encode() + b"\0" + digest)
+    return h
+
+
+def snapshot_v1(repo, readonly=False):
+    """Legacy unprefixed fingerprint for restoring pre-v0.5 checkpoint archives."""
     repo = Path(repo).resolve()
-    def read_git(*args):
-        return git(repo, *args, readonly=readonly)
+    def read_git(*args, ok=(0,)):
+        return git(repo, *args, readonly=readonly, ok=ok)
     require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
             "Use the repository root")
     head = read_git("rev-parse", "HEAD").decode().strip()
     branch = read_git("rev-parse", "--abbrev-ref", "HEAD").decode().strip()
     names = sorted(set(read_git("ls-files", "-z", "--cached", "--others",
-                           "--exclude-standard").split(b"\0")) - {b""})
-    h = hashlib.sha256((head + "\0" + branch).encode())
-    for raw in names:
-        path = repo / os.fsdecode(raw)
-        h.update(len(raw).to_bytes(8, "big") + raw)
-        if path.is_symlink():
-            digest = hashlib.sha256(os.fsencode(os.readlink(path))).digest()
-            mode = "link"
-        elif path.is_file():
-            digest = bytes.fromhex(file_sha256(path))
-            mode = str(path.stat().st_mode & 0o777)
-        elif not path.exists():
-            digest, mode = hashlib.sha256(b"").digest(), "deleted"
-        else:
-            raise Denied("Submodules/special files need a repository-specific checkpoint adapter")
-        h.update(mode.encode() + b"\0" + digest)
+                                "--exclude-standard").split(b"\0")) - {b""})
+    h = _snapshot_tree(repo, read_git, head, branch, names)
     status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
-    # Include index changes too, even when worktree contents are identical.
-    h.update(read_git("diff", "--cached", "--binary", "HEAD"))
+    h.update(read_git("diff", "--cached", "--binary", *GIT_DIFF_FLAGS, "HEAD"))
     return {"head": head, "branch": branch, "fingerprint": h.hexdigest(), "dirty": bool(status),
+            "status": status, "files": [os.fsdecode(x) for x in names]}
+
+
+def snapshot(repo, readonly=False):
+    repo = Path(repo).resolve()
+    def read_git(*args, ok=(0,)):
+        return git(repo, *args, readonly=readonly, ok=ok)
+    require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
+            "Use the repository root")
+    head = read_git("rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).decode().strip() or "unborn"
+    branch = read_git("symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1)).decode().strip() or "HEAD"
+    names = sorted(set(read_git("ls-files", "-z", "--cached", "--others",
+                                "--exclude-standard").split(b"\0")) - {b""})
+    h = _snapshot_tree(repo, read_git, head, branch, names)
+    stage = read_git("ls-files", "-z", "--stage")
+    h.update(len(stage).to_bytes(8, "big") + stage)
+    # Include staged diff without HEAD so unborn repos work; porcelain diff omits intent-to-add
+    # entries while stage includes them, distinguishing intent-to-add from staged empty blobs.
+    h.update(read_git("diff", "--cached", "--binary", *GIT_DIFF_FLAGS))
+    status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
+    return {"head": head, "branch": branch, "fingerprint": "v2:" + h.hexdigest(), "dirty": bool(status),
             "status": status, "files": [os.fsdecode(x) for x in names]}
 
 
@@ -702,10 +747,18 @@ def checkpoint_logs(s, stage):
 
 def checkpoint(s, t, output, note):
     output = Path(output).resolve()
-    repo = Path(t["repo"])
-    require(not output.is_relative_to(repo), "Checkpoint must live outside the source repository")
+    repo = Path(t["repo"]).resolve()
+    repos = [Path(task["repo"]).resolve() for task in s["tasks"].values()]
+    require(not any(output.is_relative_to(root) for root in repos),
+            "Checkpoint must live outside every task repository")
     require(not output.exists(), "Checkpoint already exists; use a new path")
     current = snapshot(repo)
+    require(current["head"] != "unborn", "Cannot checkpoint a repository with no commits")
+    require(not git(repo, "ls-files", "-u"),
+            "Cannot checkpoint a repository with unresolved merge conflicts; resolve or abort first")
+    ita = [os.fsdecode(x) for x in git(repo, "diff-files", "-z", "--name-only", "--diff-filter=A").split(b"\0") if x]
+    if ita:
+        current["ita"] = sorted(ita)
     # Archive failure must not leak a PAUSED state into the caller's live session.
     staged = copy.deepcopy(s)
     task_id = next(key for key, value in s["tasks"].items() if value is t)
@@ -721,7 +774,7 @@ def checkpoint(s, t, output, note):
             git(repo, "bundle", "create", str(stage / "history.bundle"), "--all", "HEAD")
             (stage / "state.json").write_text(json.dumps(staged, indent=2))
             (stage / "resume.md").write_text(
-                f"# Resume {target['contract']['goal']}\n\nWork: PAUSED. Validation: {gate(target)['validation']}.\n"
+                f"# Resume {target['contract']['goal']}\n\nWork: PAUSED. Validation: {gate(target, now=current)['validation']}.\n"
                 f"Head: {current['head']}\nFingerprint: {current['fingerprint']}\n"
                 f"Failed hypotheses: {target['failed_hypotheses']}.\nNext: {note}\n\n"
                 "Read state.json for the frozen contract, original request, evidence and session history.\n"
@@ -743,7 +796,7 @@ def checkpoint(s, t, output, note):
                 "Unavailable unfinished logs remain absent with unknown creation history. "
                 "Read the recovered frozen contract/history, confirm authorized persistent storage using durable, "
                 "then compare with `resume --expect FINGERPRINT`. Prior notes supply no new authority.\n")
-            (stage / "index.patch").write_bytes(git(repo, "diff", "--cached", "--binary", "HEAD"))
+            (stage / "index.patch").write_bytes(git(repo, "diff", "--cached", "--binary", *GIT_DIFF_FLAGS, "HEAD"))
             fd, tmp = tempfile.mkstemp(dir=output.parent, prefix=".checkpoint-")
             os.close(fd)
             try:
