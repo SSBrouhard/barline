@@ -31,7 +31,7 @@ A runner error or timeout exits `1`; a low score does not. Keep `--out` files ou
 
 ## Reading results
 
-- **Read the failing replies in `--out` before believing a number.** Rubrics are regexes and small structural checks. While building these, three of them graded correct replies as failures, which looks exactly like lift.
+- **Read the failing replies in `--out` before believing a number.** Rubrics are regexes and small structural checks. While building these, four of them graded correct replies as failures, which looks exactly like lift.
 - **Zero lift does not prove a file is dead.** These are single-turn questions that put the issue in front of the model. Long agentic sessions are where rules get dropped, and this harness does not reproduce them. Lift also varies by model.
 - **Some scenarios cannot discriminate.** The sorting prompts offer the three labels, and several verdict prompts are easy without guidance. They catch regressions more than they measure value.
 - Small trial counts are noisy: one reply moves a 3-trial score by 0.33.
@@ -67,4 +67,4 @@ What this supported:
 
 - `10`, `20`, `25`, `30`, `50`, `60` and `70` each changed behavior in at least one scenario on at least one model. None was removed.
 - `40-review-sorting.md` and `15-determinism.md` showed **no measured lift**, including `15` on top of `AGENT.md`. They stay: `40` defines the three categories the other roles use, and `15` states a standing project rule. Revisit both with scenarios drawn from real failures.
-- Only redundant wording was cut: "in any language" from `25`, and a twice-stated shortcut rule and a restatement of its first sentence from `50`. Their scenarios scored the same before and after.
+- Only redundant wording was cut: "in any language" from `25`, and a twice-stated shortcut rule and a restatement of its first sentence from `50`. Their scenarios scored the same on Haiku 4.5 before and after.
