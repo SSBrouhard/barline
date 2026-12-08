@@ -9,6 +9,10 @@ import tempfile
 import time
 import unittest
 
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
+
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'lean.py'
 HOOK = ROOT / 'hooks' / 'stop.py'

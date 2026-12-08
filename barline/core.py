@@ -368,6 +368,43 @@ def failures_on(t, name, fingerprint):
                (e["status"] == "FAIL" or e.get("exit_failed")))
 
 
+def unpushed(repo, now):
+    """Why HEAD is not on its upstream branch, or None. Reads local refs only, never the network,
+    so a push made without updating the remote-tracking ref still looks unpushed."""
+    if now["head"] == "unborn":
+        return "Branch has no commits to push"
+    if now["branch"] == "HEAD":
+        return "HEAD is detached; PR work needs a branch pushed to its upstream"
+    upstream = git(repo, "rev-parse", "-q", "--verify", "@{upstream}^{commit}",
+                   readonly=True, ok=(0, 1)).decode().strip()
+    if not upstream:
+        return f"Branch {now['branch']} has no upstream branch"
+    ahead = int(git(repo, "rev-list", "--count", upstream + "..HEAD", readonly=True).decode())
+    return f"HEAD is {ahead} commit{'s' if ahead != 1 else ''} ahead of its upstream branch" if ahead else None
+
+
+def _command_value(text, prop=False):
+    text = str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return text.replace(":", "%3A").replace(",", "%2C") if prop else text
+
+
+def annotate(command, result):
+    """In GitHub Actions, name each blocker as an error annotation so the run summary says why.
+    Written to stderr, which the runner also reads, so stdout stays one JSON document."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    if command == "gate":
+        lines = [(f"Barline {h['code']}", f"{h['message']}. Next: {h['next']}") for h in result["holds"]]
+    elif result.get("status") != "PASS":
+        exit_code = result.get("exit_code")
+        lines = [(f"Barline check {result['check']}", f"{result['status']}"
+                  f"{'' if exit_code is None else f' (exit {exit_code})'}. Log: {result.get('log', 'none')}")]
+    else:
+        lines = []
+    for title, message in lines:
+        print(f"::error title={_command_value(title, True)}::{_command_value(message)}", file=sys.stderr)
+
+
 def ph(name):
     """A placeholder argument the agent fills in, such as PATH or RESULT."""
     return {"ph": name}
@@ -406,7 +443,7 @@ def archive_verified(t):
         return False
 
 
-def holds_for(t, task_id, now, latest, missing, external, invalid=()):
+def holds_for(t, task_id, now, latest, missing, external, invalid=(), push=None):
     """Typed view of every blocker. Fixed holds clear only when the fact changes; soft holds
     clear only through the existing owner paths (start --follows, checkpoint plus diagnose).
     Each hold's steps are alternatives, each an ordered list; next is their prose."""
@@ -481,6 +518,10 @@ def holds_for(t, task_id, now, latest, missing, external, invalid=()):
                               new_ci if ci_needs_clean else
                               [do("consult-source", f"Actually consult the {kind} source for this tree"),
                                receipt(kind, now["head"])]))
+    if push:
+        holds.append(hold("unpushed", "fixed", push,
+                          [do("push-head", "Push HEAD to its upstream branch (git push, or git push -u "
+                              "REMOTE BRANCH to set one)")]))
     if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
         holds.append(hold("scope-unassessed", "fixed", "Lead must assess the frozen acceptance bar on this exact tree",
                           [cli("assess", "--task", task_id, "--outcome", "met", "--evidence", ph("EVIDENCE"))]))
@@ -594,9 +635,13 @@ def gate(t, now=None, task_id="TASK"):
         reasons.append("Two failed repair hypotheses; checkpoint and diagnose with new causal evidence")
     if external:
         reasons.append("External requirements need independent verification: " + ", ".join(external))
+    # PR delivery is reviewed and tested remotely, so local evidence must be on a pushed commit.
+    push = unpushed(t["repo"], now) if t["contract"].get("mode") == "pr" else None
+    if push:
+        reasons.append(push)
     if t["scope_outcome"] != "met" or t["scope_fingerprint"] != now["fingerprint"]:
         reasons.append("Lead must assess the frozen acceptance bar on this exact tree")
-    holds = holds_for(t, task_id, now, latest, missing, external, invalid)
+    holds = holds_for(t, task_id, now, latest, missing, external, invalid, push)
     status = ("FAIL" if failed else
               "BLOCKED" if blocked or external or contract_blocked or admission_blocked else
               "INCONCLUSIVE" if missing or reasons or inconclusive or holds else "PASS")
@@ -1338,11 +1383,13 @@ def main(argv=None):
             result = gate(s["tasks"][a.task], task_id=a.task)
             print(json.dumps(result, indent=2))
             if a.command == "gate":
+                annotate("gate", result)
                 return 0 if result["validation"] == "PASS" else 1
             return 0
         if a.command == "run":
             result = split_execute(a.state, a.task, a.check)
             print(json.dumps(result, indent=2))
+            annotate("run", result)
             return 0 if result["status"] == "PASS" else 1
         # Compute Git snapshots outside the ledger lock (read-only so we never contend on .git/index.lock).
         pre_snap = None

@@ -5,6 +5,7 @@ follows one and is refused, or ends where it started, loses turns. This test bui
 combinations listed in SCENARIOS, follows every alternative of every hold from a fresh copy of
 that state, and fails when Barline refuses a suggested command or the followed hold is unchanged.
 """
+import os
 import importlib.util
 import itertools
 import json
@@ -16,6 +17,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "lean.py"
@@ -34,7 +39,7 @@ CHECK = ("import pathlib, sys, time\n"
 REFUSED = 2
 ACTIONS = {"change-tree", "fix-cause", "clean-up-process", "inspect-changes", "consult-source",
            "commit-or-clean", "restore-checkpoint-tree", "owner-authorization", "continue-in",
-           "preserve-archive", "persist-ledger", "recover-archive", "reread-gate"}
+           "preserve-archive", "persist-ledger", "recover-archive", "reread-gate", "push-head"}
 
 
 class Fixture:
@@ -110,6 +115,14 @@ class Fixture:
         change(state["tasks"][self.task])
         self.state.write_text(json.dumps(state))
 
+    def push(self):
+        # A local bare remote stands in for the hosted one; nothing leaves the machine.
+        remote = self.root / "remote.git"
+        if not remote.exists():
+            subprocess.check_call(["git", "init", "-q", "--bare", str(remote)])
+            self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "-u", "origin", "HEAD")
+
     def head(self):
         return self.git("rev-parse", "HEAD").strip()
 
@@ -183,6 +196,14 @@ def dirty_for_ci(f):
 def pr_dirty_without_ci(f):
     f.start(f.contract(mode="pr", required_external=["repo-ci", "final-adversarial-review"]))
     (f.repo / "scratch.txt").write_text("dirty\n")
+
+
+def pr_unpushed(f):
+    # Pushed once with an upstream, then committed again locally.
+    f.start(f.contract(mode="pr", required_external=["repo-ci", "final-adversarial-review"]))
+    f.push()
+    (f.repo / "source.txt").write_text("local only\n")
+    f.git("commit", "-qam", "unpushed fixture commit")
 
 
 def paused(f):
@@ -274,7 +295,8 @@ SCENARIOS = [
     (failed_once, {"check-failed"}), (spun, {"spin"}),
     (blocked, {"check-blocked"}), (inconclusive, {"check-inconclusive"}), (spun_then_blocked, {"spin"}),
     (external_missing, {"external-missing"}), (external_failed, {"external-failed"}),
-    (dirty_for_ci, {"dirty-for-ci"}), (pr_dirty_without_ci, {"external-missing"}),
+    (dirty_for_ci, {"dirty-for-ci"}), (pr_dirty_without_ci, {"external-missing", "unpushed"}),
+    (pr_unpushed, {"unpushed"}),
     (paused, {"paused", "check-missing"}), (paused_moved, {"paused"}),
     (paused_moved_spun, {"paused", "check-missing"}), (paused_archive_missing, {"paused"}),
     (exhausted, {"hypotheses-exhausted", "check-missing"}), (paused_exhausted, {"paused", "hypotheses-exhausted"}),
@@ -379,6 +401,8 @@ class Follower:
             code, out = f.call("gate", "--task", successor)
             self.test.assertNotEqual(code, REFUSED, f"{self.label}: successor {successor} unusable: {out}")
             self.left_task = True
+        elif key == "push-head":
+            f.push()
         elif key == "reread-gate":
             self.holds()
         else:

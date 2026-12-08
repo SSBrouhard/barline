@@ -13,6 +13,10 @@ import subprocess
 import tarfile
 import tempfile
 
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
+
 
 def require(condition, detail):
     if not condition:

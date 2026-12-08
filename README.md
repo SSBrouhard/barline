@@ -97,7 +97,7 @@ A newer failed check also stops an older pass from reviving if the file returns 
 
 ## Beyond the basics
 
-- **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` and `steps` say what to do. `gate` passes if and only if `holds` is empty.
+- **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` and `steps` say what to do. `gate` passes if and only if `holds` is empty. In PR mode a commit that is not on its upstream branch holds too, and in GitHub Actions each hold also appears as an error annotation.
 - **Rigor and deliverables.** Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
 - **Read-only queries and concurrency.** `status`, `gate`, `tasks`, `brief` and `observe` never write the ledger. Several tasks can share one ledger and run checks at once; Barline refuses overlapping runs on the same checkout and stops a check's whole process group on timeout or interrupt.
 - **Role guidance.** `barline brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.
