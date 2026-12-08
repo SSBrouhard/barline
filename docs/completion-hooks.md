@@ -205,6 +205,16 @@ The directory-mode installer was validated on macOS with Claude Code 2.1.311 ins
 
 These observations cover only that exact Claude launch mode. Antigravity (CLI, App, IDE, and ACP), Codex app-server, and Grok ACP modes have not yet had live native smoke validation and require separate observed testing before claiming native enforcement. Registration is not automatic task enrollment and native failure behavior can still fail open.
 
+### Preparing an Antigravity smoke test
+
+When you run the first live Antigravity smoke test, keep it away from your own Antigravity setup:
+
+- **Use a disposable `--gemini-dir`.** Run `agy acp --gemini-dir /absolute/disposable/folder`. The program treats that folder as its home and loads the rules, skills, hooks and MCP servers it finds there, and nothing documented for `agy acp` turns that off. Install into that folder with `--config /absolute/disposable/folder/config/hooks.json`, so test hooks never touch `~/.gemini`.
+- **Turn off automatic updates.** Set `AGY_CLI_DISABLE_AUTO_UPDATE=true` (the value is `true`) for automated runs, so the program cannot update itself partway through. `AGY_CLI_HIDE_ACCOUNT_INFO=true` also keeps account details out of captured output.
+- **Keep the folder minimal.** Agy 1.5.23 gives the tools, skills, workflows, subagents and plugins it loads one customization budget of 20,000 tokens (`AGY_CUSTOMIZATION_BUDGET`) and silently cuts what does not fit. Barline's hooks are not part of that budget, but extra skills in the smoke folder can push the tools you are testing with out of it.
+
+Barline already caps what a hook sends back (see Limits in the [command reference](reference.md#limits)). Record the observed `agy` version and launch mode below before claiming support.
+
 ### Fixture verification
 
 Process fixtures in `tests/fixtures/hooks/` are source-derived examples, not native captures. They verify stdin/stdout/exit translation, read-only target observation, malformed and missing context, child filtering, native identities, handoffs, repeated rejection and deadline behavior for Antigravity, Claude Code, Codex CLI and Grok CLI. They cannot establish that a particular installed client loads, trusts or enforces its hooks. Native support must be recorded separately with the exact version, launch mode, isolated configuration and observed outcomes. No client configuration is activated by these examples.

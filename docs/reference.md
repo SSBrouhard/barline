@@ -131,6 +131,23 @@ New ledgers use format `version: 2` with `tasks` and `events`. Tasks have no dea
 
 Format-1 ledgers from the budgeted v0.1 implementation are rejected unchanged, including expired ledgers. There is no compatibility mode, automatic migration or reset. Before continuing one, back up the original, inspect held reservations and unfinished checks, and verify/clean up any owned work. A reviewed conversion must retain task IDs, contracts, links, conflicts, evidence, hypotheses, checkpoints and event history in the same session; remove the obsolete session accounting fields and task deadlines, and set the format to 2. An unfinished check needs a BLOCKED result so an earlier PASS is not exposed. Preserve the old ledger as the historical source for removed accounting. Update recovered checkpoint ledgers consistently and re-confirm any changed archive identity. Do not simply change the version number or initialize another ledger to abandon history. Barline does not convert existing ledgers.
 
+## Limits
+
+Every hard-coded limit, and what kind it is. A **safety bound** keeps Barline or a client's hook protocol within known resources; raising it would trade that guarantee away. A **policy** limit is a judgment about agent behavior; it is cleared through its hold's listed steps, not by a flag.
+
+| Limit | Value | Kind | Adjustable |
+| --- | --- | --- | --- |
+| Failed repair hypotheses before `hypotheses-exhausted` | 2 | Policy | No; checkpoint plus `diagnose` resets the count |
+| Failed runs of one check on one tree before `spin` | 2 | Policy | No; change the tree, or checkpoint plus `diagnose` |
+| `repeat` on a check | 1 to 100 | Policy | Per check, within the range |
+| Check timeout | Any positive number of seconds; 120 for inline quick start | Safety bound | Per check (`timeout_seconds`), or `--timeout` on inline `start` |
+| Waiting for the ledger lock | 10 s; 60 s when recording a finished check | Safety bound | No; contention is reported rather than waited on indefinitely |
+| `observe` and shared-hook deadline | 5 s default, at most 60 s | Safety bound | `--timeout` |
+| Native hook evaluator deadline | At most 5 s, inside a native hook timeout of at least 10 s | Safety bound | `--timeout` up to 5 s; the installer registers 10 s |
+| Hook request size | 1 MiB | Safety bound | No |
+| Hook block message | Gate reason up to 1,200 characters, whole message up to 9,000 | Safety bound | No |
+| Check log size | Not capped | None | Manage logs outside Barline |
+
 ## What Barline controls
 
 | Boundary | Behavior |
