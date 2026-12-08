@@ -6,13 +6,13 @@ The shared guard observes one explicitly enrolled native lead session and task. 
 
 ## Reversible setup
 
-`barline-hook` provides reversible `install`, `doctor`, `uninstall`, `list` and `unenroll` commands (plus `enroll`, below). Package installation alone never registers or activates hooks.
+`barline-hook` provides reversible `install`, `doctor`, `uninstall`, `list` and `unenroll` commands (plus `enroll`, below, and `--version`). Package installation alone never registers or activates hooks.
 
 ```sh
 barline-hook install --client codex              # preview only
 barline-hook install --client codex --apply      # explicitly register two hooks
 barline-hook doctor --client codex
-barline-hook list                                # inspect enrolled sessions
+barline-hook list                                # inspect enrolled sessions (optional --bindings-dir)
 barline-hook uninstall --client codex --apply    # remove only these registrations
 ```
 
@@ -26,8 +26,9 @@ Use `--config /absolute/file.json` for an app-specific supported settings file.
 Antigravity uses top-level named hooks (`"barline"`) with flat `PreInvocation` and `Stop` handler arrays; Claude, Codex and Grok use grouped `UserPromptSubmit` and `Stop` arrays under `"hooks"`.
 The optional `--bindings-dir /absolute/external/directory` defaults during setup
 to `~/.local/state/barline/bindings`. Setup prints its exact paths, preserves
-unrelated settings/hooks and config symlinks, and changes no trust settings,
+unrelated settings/hooks, UTF-8 text, `$`-prefixed metadata keys (such as `$schema` in Antigravity `hooks.json`) and config symlinks, and changes no trust settings,
 compatibility scanning, ledger or session enrollment. Invalid config is refused.
+Directory-mode install and uninstall recognize both `barline-hook` and legacy `hooks/stop.py` / `barline/hook.py` directory-mode registrations (so upgrading or removing older registrations leaves no stale duplicates), and uninstall removes an empty `"hooks"` container once its last Barline entry is removed.
 An existing disabled `"barline"` hook (`"enabled": false`) in Antigravity or a manual fixed-binding Barline hook is also refused during install,
 so it cannot silently conflict with directory mode.
 Uninstall preserves manual fixed-binding registrations; review them separately.
@@ -64,10 +65,10 @@ barline-hook unenroll --client codex --session-id ACTUAL_NATIVE_SESSION_ID \
   --bindings-dir /absolute/external/directory
 ```
 
-This archives the context without deleting its history or ledger. Explicitly
+This archives the context without deleting its history or ledger, and handles a missing `.lock` file safely after verifying outside-checkout boundaries. Explicitly
 enroll the successor afterward. Retirement does not require valid task evidence.
-For a corrupt context, supply the exact target `--repo` as well as the client,
-native session ID and bindings directory; it archives the raw context for recovery.
+For a corrupt context or dangling symlink, supply the exact target `--repo` as well as the client,
+native session ID and bindings directory; it archives the raw context or symlink for recovery.
 Uninstall removes registrations while retaining
 contexts; reinstall reactivates any remaining enrollments. Unenroll retired
 sessions first if that is not intended. Preserve the installed Python environment:
@@ -146,7 +147,7 @@ The core cannot authenticate lead-recorded acceptance, external verification or 
 
 ## Native command adapters
 
-`barline-hook native --client antigravity|claude|codex|grok [--binding /external/context.json | --bindings-dir /external/bindings] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. For Claude, Codex and Grok, the adapter translates complete, valid pause, explicit handoff and not-applicable into `{}` and translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. For Antigravity, `Stop` translates allowed completion, valid pause, explicit handoff, irrelevant terminations and not-applicable into `{"decision":""}` and translates blocking conditions and errors into `{"decision":"continue","reason":"..."}` (the documented Antigravity signal to re-enter the loop). After native normalization recognizes a valid `UserPromptSubmit` or Antigravity `PreInvocation`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt: Claude/Codex receive diagnostic `additionalContext`, Antigravity receives a diagnostic `injectSteps` `systemMessage` without terminating, and Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. The input/normalization and evaluation workers share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
+`barline-hook native --client antigravity|claude|codex|grok [--binding /external/context.json | --bindings-dir /external/bindings] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. For Claude, Codex and Grok, the adapter translates complete, valid pause, explicit handoff and not-applicable into `{}` and translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. For Antigravity, `Stop` translates allowed completion, valid pause, explicit handoff, irrelevant terminations and not-applicable into `{"decision":""}` and translates blocking conditions and errors into `{"decision":"continue","reason":"..."}` (the documented Antigravity signal to re-enter the loop). After native normalization recognizes a valid `UserPromptSubmit` or Antigravity `PreInvocation`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt: Claude/Codex receive diagnostic `additionalContext`, Antigravity receives a diagnostic `injectSteps` `systemMessage` without terminating, and Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. In-process input/normalization (under a hard thread watchdog) and the single evaluation worker (spawned only when an enrolled binding matches) share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
 
 An omitted binding means the optional guard is not enrolled. An explicitly configured binding must exist and match. No latest-session discovery or automatic enrollment occurs. Native event kind and known child/fork metadata are checked before binding reads, including Codex children that share their parent's `session_id`. Unknown or malformed identity metadata blocks rather than selecting the parent. Child events, teardown, interruption and API-failure events return irrelevant allow responses (`{"decision":""}` for Antigravity `Stop`, `{}` otherwise), never a completion receipt. Grok `Stop` is applicable only for `reason: end_turn`; Antigravity `Stop` is applicable only for `terminationReason: NO_TOOL_CALL` (cancellation, error, invocation-cap and budget-cap terminations are treated as irrelevant so hooks never keep a terminated loop alive).
 
