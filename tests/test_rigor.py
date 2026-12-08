@@ -22,6 +22,8 @@ CLI = ROOT / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_rigor", ROOT / "barline" / "core.py")
 CORE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CORE)
+# core.py re-exports; patch collaborators where execution looks them up.
+from barline import execution as EXECUTION  # noqa: E402
 
 
 class RigorTests(unittest.TestCase):
@@ -327,7 +329,7 @@ class RigorTests(unittest.TestCase):
             if len(calls) == 2:
                 result = dict(result, fingerprint="moved")
             return result
-        with mock.patch.object(CORE, "snapshot", side_effect=flicker):
+        with mock.patch.object(EXECUTION, "snapshot", side_effect=flicker):
             e = CORE.execute(state, state["tasks"]["one"], "test", self.state, task_id="one")
         self.assertEqual(e["status"], "INCONCLUSIVE")
         self.assertEqual(len(e["runs"]), 1)
@@ -337,7 +339,7 @@ class RigorTests(unittest.TestCase):
         e = {}
         def slow_save(path, value):
             time.sleep(0.3)
-        with open(self.root / "log", "wb") as out, mock.patch.object(CORE, "save", side_effect=slow_save):
+        with open(self.root / "log", "wb") as out, mock.patch.object(EXECUTION, "save", side_effect=slow_save):
             rc, detail = CORE.launch([sys.executable, "-c", "import time; time.sleep(0.2)"], self.repo, out, 0.1,
                                      e, {}, self.state)
         self.assertIsNone(rc)
@@ -378,8 +380,8 @@ class RigorTests(unittest.TestCase):
             slow.append(True)
             return next(alive)
         with open(self.root / "log", "wb") as out, \
-                mock.patch.object(CORE, "group_alive", side_effect=group_alive), \
-                mock.patch.object(CORE, "save"), \
+                mock.patch.object(EXECUTION, "group_alive", side_effect=group_alive), \
+                mock.patch.object(EXECUTION, "save"), \
                 mock.patch.object(CORE.time, "sleep", side_effect=lambda seconds: real_sleep(0.3 if slow else seconds)):
             rc, detail = CORE.launch([sys.executable, "-c", "pass"], self.repo, out, 0.2, {}, {}, self.state)
         self.assertIsNone(rc)
@@ -456,7 +458,7 @@ class RigorTests(unittest.TestCase):
             seen.append(json.loads(state_path.read_text())["tasks"]["one"]["evidence"][-1]["runs"])
             return 0, ""
         s = json.loads(self.state.read_text())
-        with mock.patch.object(CORE, "launch", side_effect=launch):
+        with mock.patch.object(EXECUTION, "launch", side_effect=launch):
             CORE.execute(s, s["tasks"]["one"], "test", self.state, "one")
         self.assertEqual([len(runs) for runs in seen], [1, 2])
         self.assertIsNone(seen[0][0]["exit_code"])

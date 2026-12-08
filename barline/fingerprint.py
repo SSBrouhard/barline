@@ -1,0 +1,140 @@
+"""Git observation: exact-tree snapshots, fingerprints and upstream state."""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+
+from barline.errors import Denied, require
+
+
+GIT_ENV_ALLOW = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"})
+
+
+GIT_SAFE_CFG = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.untrackedCache=false",
+    "-c", "core.trustctime=true",
+    "-c", "core.checkStat=default",
+    "-c", "core.filemode=true",
+    "-c", "core.symlinks=true",
+    "-c", "core.ignoreStat=false",
+)
+
+
+GIT_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
+
+
+def git(repo, *args, readonly=False, ok=(0,)):
+    # Strip repo-location, config-injection and external-diff env overrides;
+    # observation must also skip Git's optional index refresh and locks.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_ENV_ALLOW}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    if readonly:
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+    p = subprocess.run(["git", "-C", str(repo), *GIT_SAFE_CFG, *args], capture_output=True, env=env)
+    require(p.returncode in ok, p.stderr.decode(errors="replace").strip() or "Git failed")
+    return p.stdout
+
+
+def hash_stream(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def file_sha256(path):
+    with open(path, "rb") as stream:
+        return hash_stream(stream)
+
+
+def _snapshot_tree(repo, read_git, head, branch, names):
+    h = hashlib.sha256((head + "\0" + branch).encode())
+    for raw in names:
+        path = repo / os.fsdecode(raw)
+        h.update(len(raw).to_bytes(8, "big") + raw)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            digest, mode = hashlib.sha256(b"").digest(), "deleted"
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                digest, mode = hashlib.sha256(os.fsencode(os.readlink(path))).digest(), "link"
+            elif stat.S_ISREG(st.st_mode):
+                digest, mode = bytes.fromhex(file_sha256(path)), str(st.st_mode & 0o777)
+            else:
+                raise Denied("Submodules/special files need a repository-specific checkpoint adapter")
+        h.update(mode.encode() + b"\0" + digest)
+    return h
+
+
+def snapshot_v1(repo, readonly=False, legacy_diff=False):
+    """Legacy unprefixed fingerprint for restoring pre-v0.5 checkpoint archives."""
+    repo = Path(repo).resolve()
+    def read_git(*args, ok=(0,)):
+        return git(repo, *args, readonly=readonly, ok=ok)
+    require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
+            "Use the repository root")
+    head = read_git("rev-parse", "HEAD").decode().strip()
+    branch = read_git("rev-parse", "--abbrev-ref", "HEAD").decode().strip()
+    names = sorted(set(read_git("ls-files", "-z", "--cached", "--others",
+                                "--exclude-standard").split(b"\0")) - {b""})
+    h = _snapshot_tree(repo, read_git, head, branch, names)
+    status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
+    diff_args = ("diff", "--cached", "--binary", "HEAD") if legacy_diff else (
+        "diff", "--cached", "--binary", *GIT_DIFF_FLAGS, "HEAD")
+    h.update(read_git(*diff_args))
+    return {"head": head, "branch": branch, "fingerprint": h.hexdigest(), "dirty": bool(status),
+            "status": status, "files": [os.fsdecode(x) for x in names]}
+
+
+def matches_saved_fingerprint(repo, saved_fp, now=None, readonly=True):
+    """Compare repo against a saved checkpoint fingerprint, supporting legacy unprefixed v1."""
+    if not isinstance(saved_fp, str) or not saved_fp:
+        return False
+    if saved_fp.startswith("v2:"):
+        current = now if now is not None else snapshot(repo, readonly=readonly)
+        return current["fingerprint"] == saved_fp
+    if snapshot_v1(repo, readonly=readonly)["fingerprint"] == saved_fp:
+        return True
+    return snapshot_v1(repo, readonly=readonly, legacy_diff=True)["fingerprint"] == saved_fp
+
+
+def snapshot(repo, readonly=False):
+    repo = Path(repo).resolve()
+    def read_git(*args, ok=(0,)):
+        return git(repo, *args, readonly=readonly, ok=ok)
+    require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
+            "Use the repository root")
+    head = read_git("rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).decode().strip() or "unborn"
+    branch = read_git("symbolic-ref", "-q", "--short", "HEAD", ok=(0, 1)).decode().strip() or "HEAD"
+    names = sorted(set(read_git("ls-files", "-z", "--cached", "--others",
+                                "--exclude-standard").split(b"\0")) - {b""})
+    h = _snapshot_tree(repo, read_git, head, branch, names)
+    stage = read_git("ls-files", "-z", "--stage")
+    h.update(len(stage).to_bytes(8, "big") + stage)
+    # Include staged diff without HEAD so unborn repos work; porcelain diff omits intent-to-add
+    # entries while stage includes them, distinguishing intent-to-add from staged empty blobs.
+    h.update(read_git("diff", "--cached", "--binary", *GIT_DIFF_FLAGS))
+    status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
+    return {"head": head, "branch": branch, "fingerprint": "v2:" + h.hexdigest(), "dirty": bool(status),
+            "status": status, "files": [os.fsdecode(x) for x in names]}
+
+
+def unpushed(repo, now):
+    """Why HEAD is not on its upstream branch, or None. Reads local refs only, never the network,
+    so a push made without updating the remote-tracking ref still looks unpushed."""
+    if now["head"] == "unborn":
+        return "Branch has no commits to push"
+    if now["branch"] == "HEAD":
+        return "HEAD is detached; PR work needs a branch pushed to its upstream"
+    upstream = git(repo, "rev-parse", "-q", "--verify", "@{upstream}^{commit}",
+                   readonly=True, ok=(0, 1)).decode().strip()
+    if not upstream:
+        return f"Branch {now['branch']} has no upstream branch"
+    ahead = int(git(repo, "rev-list", "--count", upstream + "..HEAD", readonly=True).decode())
+    return f"HEAD is {ahead} commit{'s' if ahead != 1 else ''} ahead of its upstream branch" if ahead else None

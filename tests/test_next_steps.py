@@ -465,7 +465,8 @@ class NextStepTests(unittest.TestCase):
 
     def test_steps_name_only_known_actions(self):
         # A new action kind must be taught to Follower above, with how an agent performs it.
-        source = (ROOT / "barline" / "core.py").read_text()
+        source = "".join(path.read_text() for path in sorted((ROOT / "barline").glob("*.py")))
+        self.assertIn('do("', source)
         self.assertEqual(set(re.findall(r'do\("([a-z-]+)"', source)), ACTIONS)
 
 

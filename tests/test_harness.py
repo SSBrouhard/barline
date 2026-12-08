@@ -24,6 +24,8 @@ CLI = Path(__file__).resolve().parents[1] / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_under_test", CLI.parent / "barline" / "core.py")
 HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
+# core.py re-exports; patch collaborators in the module that looks them up.
+from barline import checkpointing as CHECKPOINTING, commands as COMMANDS  # noqa: E402
 
 
 class HarnessTests(unittest.TestCase):
@@ -675,7 +677,7 @@ class HarnessTests(unittest.TestCase):
             if Path(path).resolve() == output.resolve():
                 raise OSError("hash fault")
             return digest(path)
-        with mock.patch.object(HARNESS, "file_sha256", side_effect=failing_hash):
+        with mock.patch.object(CHECKPOINTING, "file_sha256", side_effect=failing_hash):
             with self.assertRaises(HARNESS.CheckpointPublished) as raised:
                 HARNESS.checkpoint(session, session["tasks"]["one"], output, "Continue")
         self.assertEqual(raised.exception.archive, str(output.resolve()))
@@ -691,7 +693,7 @@ class HarnessTests(unittest.TestCase):
         disk = self.state.read_bytes()
         output = self.root / "save-fault.tgz"
         stderr = io.StringIO()
-        with mock.patch.object(HARNESS, "save", side_effect=OSError("ledger save fault")):
+        with mock.patch.object(COMMANDS, "save", side_effect=OSError("ledger save fault")):
             with contextlib.redirect_stderr(stderr):
                 result = HARNESS.main(["--state", str(self.state), "checkpoint", "--task", "one",
                                        "--output", str(output), "--next", "Continue"])
