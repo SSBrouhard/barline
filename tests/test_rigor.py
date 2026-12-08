@@ -729,6 +729,34 @@ class RigorTests(unittest.TestCase):
         ], text=True).strip()
         self.assertEqual(lazy_check, "False")
 
+    def test_version_ignores_unrelated_pyproject(self):
+        # A pyproject.toml beside an installed package (for example dropped into site-packages)
+        # must not supply barline's version unless it is barline's own.
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            (site / "barline").mkdir()
+            (site / "barline" / "__init__.py").write_text((ROOT / "barline" / "__init__.py").read_text())
+            (site / "pyproject.toml").write_text('[project]\nname = "other"\nversion = "9.9.9"\n')
+            code = f"import sys; sys.path.insert(0, {str(site)!r}); import barline; print(barline.__version__)"
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            # -S skips site-packages, so an installed barline cannot answer and the fallback is used.
+            found = subprocess.check_output([sys.executable, "-B", "-S", "-c", code], text=True, env=env).strip()
+            self.assertNotEqual(found, "9.9.9")
+            (site / "pyproject.toml").write_text('[project]\nname = "barline"\nversion = "9.9.9"\n')
+            found = subprocess.check_output([sys.executable, "-B", "-S", "-c", code], text=True, env=env).strip()
+            self.assertEqual(found, "9.9.9")
+
+    def test_every_command_has_help(self):
+        out = subprocess.check_output([sys.executable, "-B", str(CLI), "--help"], text=True)
+        listed = out.split("positional arguments:", 1)[1].split("options:", 1)[0]
+        for name in ("init", "tasks", "observe", "start", "status", "gate", "run", "assess", "hypothesis",
+                     "park", "checkpoint", "durable", "resume", "receipt", "brief", "diagnose"):
+            self.assertRegex(listed, rf"(?m)^    {name} +\S", f"{name} has no --help description")
+        hook = subprocess.check_output([sys.executable, "-B", "-m", "barline.hook", "--help"], text=True, cwd=ROOT)
+        for name in ("install", "doctor", "uninstall", "enroll", "unenroll", "list", "handoff", "native"):
+            self.assertRegex(hook, rf"(?m)^  {name} +\S")
+        self.assertNotIn("_evaluate", hook)
+
 
 if __name__ == "__main__":
     unittest.main()
