@@ -1,0 +1,33 @@
+{
+  "goal": "Add the saved-filters endpoint and its settings screen.",
+  "owner_request": "Replace with the current user request reference.",
+  "mode": "local",
+  "rigor": "standard",
+  "deliverable": "change",
+  "non_goals": ["Schema changes to existing tables", "Unrelated lint or type cleanups"],
+  "must_happen": [
+    "Types compile with no errors (check: typecheck)",
+    "Code matches the project's format and lint rules (checks: format, lint)",
+    "Saving, listing and deleting a filter round-trips through the real API and database (check: integration)",
+    "The filter parser's tests reject deliberately broken parser code (check: mutation)",
+    "A first-time user can tell from the settings screen what a saved filter does (no tool decides this: assess)"
+  ],
+  "must_never": [
+    "UI modules import database modules (check: boundaries)",
+    "One account reads another account's filters (check: integration)"
+  ],
+  "policy_sources": [
+    "Read the target project's current instructions, package.json and CI workflow",
+    "Map each npm script below to a tool the project really runs, cheapest first, and drop a layer it does not have (mutation is the optional, slow one)",
+    "Checks must not rewrite files; gitignore their caches and report folders, or the run is INCONCLUSIVE"
+  ],
+  "checks": {
+    "typecheck": {"argv": ["npm", "run", "typecheck"], "timeout_seconds": 120, "expected_exit": 0},
+    "format": {"argv": ["npm", "run", "format:check"], "timeout_seconds": 60, "expected_exit": 0},
+    "lint": {"argv": ["npm", "run", "lint"], "timeout_seconds": 120, "expected_exit": 0},
+    "boundaries": {"argv": ["npm", "run", "lint:boundaries"], "timeout_seconds": 120, "expected_exit": 0},
+    "integration": {"argv": ["npm", "run", "test:integration"], "timeout_seconds": 600, "expected_exit": 0},
+    "mutation": {"argv": ["npm", "run", "test:mutation"], "timeout_seconds": 1800, "expected_exit": 0}
+  },
+  "required_external": []
+}
