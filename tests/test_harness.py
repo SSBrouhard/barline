@@ -16,6 +16,10 @@ import time
 import unittest
 from unittest import mock
 
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
+
 CLI = Path(__file__).resolve().parents[1] / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_under_test", CLI.parent / "barline" / "core.py")
 HARNESS = importlib.util.module_from_spec(SPEC)
@@ -40,6 +44,14 @@ class HarnessTests(unittest.TestCase):
 
     def git(self, *args, repo=None):
         return subprocess.check_output(["git", "-C", str(repo or self.repo), *args], stderr=subprocess.DEVNULL)
+
+    def push(self):
+        # PR mode holds until HEAD is on its upstream; a local bare remote stands in for the hosted one.
+        remote = self.root / "remote.git"
+        if not remote.exists():
+            subprocess.check_call(["git", "init", "-q", "--bare", str(remote)])
+            self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "-u", "origin", "HEAD")
 
     def call(self, *args, code=0):
         p = subprocess.run([sys.executable, str(CLI), "--state", str(self.state), *map(str, args)],
@@ -219,6 +231,7 @@ class HarnessTests(unittest.TestCase):
         for kind in c["required_external"]:
             self.call("receipt", "--task", "pr", "--kind", kind, "--reference", "/fixture/evidence",
                       "--verified-by", "fixture", "--head", head, "--result", "PASS")
+        self.push()
         self.assertEqual(self.call("gate", "--task", "pr")["validation"], "PASS")
         c["owner_request"] = "Owner follow-up"
         for mode, external in (("local", []), ("pr", ["repo-ci", "final-adversarial-review"])):
@@ -965,6 +978,9 @@ class HarnessTests(unittest.TestCase):
             self.call("receipt", "--task", "pr", "--kind", kind,
                       "--reference", "https://example.invalid/fixture-evidence", "--verified-by", "test-fixture",
                       "--head", self.git("rev-parse", "HEAD").decode().strip(), "--result", "PASS")
+        unpushed = self.call("gate", "--task", "pr", code=1)
+        self.assertEqual([h["code"] for h in unpushed["holds"]], ["unpushed"])
+        self.push()
         self.assertEqual(self.call("gate", "--task", "pr")["validation"], "PASS")
         (self.repo / "source.txt").write_text("dirty candidate")
         self.assertEqual(self.call("gate", "--task", "pr", code=1)["validation"], "BLOCKED")

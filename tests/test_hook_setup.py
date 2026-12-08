@@ -12,6 +12,10 @@ from barline.setup import configure, session_binding
 from barline.core import Denied
 from test_completion_hooks import CompletionFixture, HOOK
 
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
+
 
 class RegistrationTests(unittest.TestCase):
     def setUp(self):

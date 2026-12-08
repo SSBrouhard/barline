@@ -13,6 +13,10 @@ import sys
 import tempfile
 import unittest
 
+# Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
+# so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
+os.environ.pop("GITHUB_ACTIONS", None)
+
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_rigor", ROOT / "barline" / "core.py")
@@ -745,6 +749,56 @@ class RigorTests(unittest.TestCase):
             (site / "pyproject.toml").write_text('[project]\nname = "barline"\nversion = "9.9.9"\n')
             found = subprocess.check_output([sys.executable, "-B", "-S", "-c", code], text=True, env=env).strip()
             self.assertEqual(found, "9.9.9")
+
+    def test_github_actions_annotations_name_each_blocker_on_stderr(self):
+        state = self.root / "annotate.json"
+        env = {**os.environ, "GITHUB_ACTIONS": "true"}
+        def cli(*args, env=env):
+            return subprocess.run([sys.executable, "-B", str(CLI), "--state", str(state), *args],
+                                  capture_output=True, text=True, env=env)
+        self.assertEqual(cli("start", "--task", "fix", "--repo", str(self.repo), "--goal", "Fix it",
+                             "--check", "test=false").returncode, 0)
+        run = cli("run", "--task", "fix", "--check", "test")
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(json.loads(run.stdout)["status"], "FAIL")  # stdout stays one JSON document
+        self.assertRegex(run.stderr, r"^::error title=Barline check test::FAIL \(exit 1\)\. Log: \S+\n$")
+        gate = cli("gate", "--task", "fix")
+        holds = json.loads(gate.stdout)["holds"]
+        lines = gate.stderr.splitlines()
+        self.assertEqual(len(lines), len(holds))
+        for line, h in zip(lines, holds):
+            self.assertTrue(line.startswith(f"::error title=Barline {h['code']}::{h['message']}. Next: "), line)
+        quiet = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+        self.assertEqual(cli("gate", "--task", "fix", env=quiet).stderr, "")
+        # Values are percent-encoded so a newline or comma cannot end the command or add a property.
+        self.assertEqual(CORE._command_value("50% a\nb\r"), "50%25 a%0Ab%0D")
+        self.assertEqual(CORE._command_value("a:b,c", prop=True), "a%3Ab%2Cc")
+
+    def test_pr_mode_holds_until_head_is_pushed(self):
+        state = self.root / "pr.json"
+        contract = self.root / "pr-contract.json"
+        contract.write_text(json.dumps({
+            "goal": "g", "owner_request": "o", "mode": "pr",
+            "checks": {"test": {"argv": ["true"], "timeout_seconds": 10}},
+            "required_external": ["repo-ci", "final-adversarial-review"], "must_happen": ["x"],
+            "must_never": ["y"], "non_goals": ["z"], "policy_sources": ["p"]}))
+        def gate():
+            out = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(state), "gate", "--task", "pr"],
+                                 capture_output=True, text=True).stdout
+            return [h["message"] for h in json.loads(out)["holds"] if h["code"] == "unpushed"]
+        subprocess.check_call([sys.executable, "-B", str(CLI), "--state", str(state), "init"], stdout=subprocess.DEVNULL)
+        subprocess.check_call([sys.executable, "-B", str(CLI), "--state", str(state), "start", "--task", "pr",
+                               "--repo", str(self.repo), "--contract", str(contract)], stdout=subprocess.DEVNULL)
+        branch = self.git("symbolic-ref", "--short", "HEAD").decode().strip()
+        self.assertEqual(gate(), [f"Branch {branch} has no upstream branch"])
+        subprocess.check_call(["git", "init", "-q", "--bare", str(self.root / "remote.git")])
+        self.git("remote", "add", "origin", str(self.root / "remote.git"))
+        self.git("push", "-q", "-u", "origin", "HEAD")
+        self.assertEqual(gate(), [])
+        self.git("commit", "-q", "--allow-empty", "-m", "local only")
+        self.assertEqual(gate(), ["HEAD is 1 commit ahead of its upstream branch"])
+        self.git("checkout", "-q", "--detach")
+        self.assertEqual(gate(), ["HEAD is detached; PR work needs a branch pushed to its upstream"])
 
     def test_every_command_has_help(self):
         out = subprocess.check_output([sys.executable, "-B", str(CLI), "--help"], text=True)

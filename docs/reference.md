@@ -35,6 +35,8 @@ These checks enforce the declared lifecycle, not semantic classification. The CL
 
 For PR delivery set `mode` to `pr`, retain the existing repo requirements and include `repo-ci` and `final-adversarial-review` in `required_external`. Add any required baseline/platform/security lanes. Ordinary `receipt` pointers leave the gate BLOCKED. After actually reading the authoritative CI result or independent review, the lead can add a matching receipt with `--verified-by 'named source actually consulted'`, its actual `--reference` URL/path, `--head` and `--result`. All required receipts must be PASS on the exact candidate, and repo CI requires a clean tree. Edits invalidate them. A later FAIL supersedes earlier success.
 
+In PR mode, `gate` also holds with `unpushed` until HEAD is on its upstream branch: when the branch has no upstream, HEAD is ahead of it, or HEAD is detached. The check reads local refs only and never contacts the remote, so a push that did not update the remote-tracking branch (for example `git push origin HEAD:other`) still reads as unpushed; push to the upstream, or set it with `git push -u`.
+
 External verification is recorded by the lead, not fetched or authenticated by this CLI. The flag is an evidence declaration, not an approval request or security proof. Do not add it to an unverified agent claim. The lead's final report must name the independently observed checks/revision, required review independence, and this automation limit.
 
 [AGENT.md](../AGENT.md)'s review requirements are unchanged. Local work does not trigger them merely because this harness is used. Repo-specific requirements always win. Switching a PR contract to local to evade an obligation is prohibited.
@@ -49,7 +51,7 @@ Contract validation reports every fault at once: the error JSON carries a `fault
 
 | Kind | Codes | Cleared by |
 | --- | --- | --- |
-| fixed | `check-missing`, `check-failed`, `check-blocked`, `check-inconclusive`, `external-missing`, `external-failed`, `dirty-for-ci`, `scope-unassessed`, `paused` | Changing the underlying fact |
+| fixed | `check-missing`, `check-failed`, `check-blocked`, `check-inconclusive`, `external-missing`, `external-failed`, `dirty-for-ci`, `unpushed`, `scope-unassessed`, `paused` | Changing the underlying fact |
 | soft | `contract-invalid`, `contract-conflict`, `superseded`, `hypotheses-exhausted`, `spin` | Their listed steps only: `start --follows` with the owner's authorization, checkpoint plus `diagnose` with new causal evidence, or for `spin` a changed tree. A superseded task never clears; continue in its successor. |
 
 Each hold in `gate` output also has `steps`: alternatives, each an ordered list. A step is one of:
@@ -58,7 +60,7 @@ Each hold in `gate` output also has `steps`: alternatives, each an ordered list.
 - `{"do": KEY, "text": TEXT}`: an action outside Barline;
 - `{"clear": CODE}`: another hold to clear first.
 
-`next` is their prose, and `observe` leaves `steps` out to keep the hook's response small. Steps follow these rules:
+`next` is their prose, and `observe` leaves `steps` out to keep the hook's response small. When `GITHUB_ACTIONS` is `true`, a nonpassing `gate` also writes one `::error` annotation per hold to stderr, and a nonpassing `run` writes one naming the check, its result and log, so the run summary shows why the step failed. Stdout stays a single JSON document. Steps follow these rules:
 
 - A superseded task shows only its successor hold, and a conflicted one only its `start --follows` step, since both refuse check and acceptance work.
 - A stored contract that breaks a rule of this version, such as one frozen by an older release that ignored `rigor`, `deliverable` or `fail_first`, is `contract-invalid`: `run` and `assess --outcome met` refuse it, `gate` and `observe` report it, and the only step is a linked task with a valid contract.
