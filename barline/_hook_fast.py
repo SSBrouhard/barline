@@ -1,4 +1,6 @@
 """Stdlib-only fast path and watchdog supervision for barline-hook native."""
+from __future__ import annotations
+
 import _thread
 import hashlib
 import json
@@ -10,6 +12,15 @@ import signal
 import subprocess
 import sys
 import time
+
+# Avoid importing typing at runtime: unenrolled native events must stay cheap. Type checkers
+# treat a module-level TYPE_CHECKING name as true.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from typing import Any
+
+    JSON = dict[str, Any]
 
 CLIENTS = ('claude', 'codex', 'grok', 'antigravity')
 MAX_REQUEST = 1024 * 1024
@@ -37,28 +48,28 @@ class FastDenied(Exception):
     pass
 
 
-def require(condition, message):
+def require(condition: object, message: str) -> None:
     if not condition:
         raise FastDenied(message)
 
 
-def blocked(reason):
+def blocked(reason: object) -> JSON:
     return {'decision': 'block', 'reason': str(reason)[:2000]}
 
 
-def native_blocked(client, reason):
+def native_blocked(client: str | None, reason: object) -> JSON:
     if client == 'antigravity':
         return {'decision': 'continue', 'reason': str(reason)[:2000]}
     return blocked(reason)
 
 
-def native_allow(client, event_name=None):
+def native_allow(client: str | None, event_name: str | None = None) -> JSON:
     if client == 'antigravity' and event_name == 'Stop':
         return {'decision': ''}
     return {}
 
 
-def prompt_unavailable(client, reason):
+def prompt_unavailable(client: str | None, reason: object) -> JSON:
     # Grok discards allowed prompt context. Never veto human recovery input.
     if client == 'grok':
         return {}
@@ -70,18 +81,18 @@ def prompt_unavailable(client, reason):
     return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': message}}
 
 
-def required_text(value, description):
+def required_text(value: Any, description: str) -> str:
     require(isinstance(value, str) and bool(value.strip()), description + ' required')
     return value
 
 
-def absolute(value, description):
+def absolute(value: Any, description: str) -> Path:
     path = Path(required_text(value, description))
     require(path.is_absolute(), description + ' must be absolute')
     return path.resolve()
 
 
-def session_binding(directory, client, session_id):
+def session_binding(directory: str, client: str, session_id: str) -> Path:
     require(client in CLIENTS, 'Explicit native client required')
     require(isinstance(session_id, str) and bool(session_id.strip()), 'Native session identity required')
     root = absolute(directory, 'Bindings directory')
@@ -89,7 +100,7 @@ def session_binding(directory, client, session_id):
     return root / (digest + '.json')
 
 
-def _check_child_metadata(event):
+def _check_child_metadata(event: JSON) -> bool:
     for key in ('agent_id', 'agent_type', 'subagentType', 'subagent_type',
                 'parent_session_id', 'parentSessionId', 'parent_thread_id'):
         value = event.get(key)
@@ -104,7 +115,7 @@ def _check_child_metadata(event):
     return False
 
 
-def normalize(event, client):
+def normalize(event: Any, client: str) -> tuple[str, JSON, bool] | None:
     """Reject irrelevant/child events before touching any selected binding."""
     require(isinstance(event, dict), 'Native input must be an object')
     if client == 'antigravity':
@@ -142,9 +153,11 @@ def normalize(event, client):
                 'Wrong client adapter: Antigravity envelopes require --client antigravity and isolated registration')
         camel = event.get('hookEventName')
         snake = event.get('hook_event_name')
-        name = GROK_EVENTS.get(camel) if camel is not None else snake
-        require(name is not None and (snake is None or snake == name),
+        # Checked non-None just below; require() records that for readers, not the type checker.
+        grok_name: Any = GROK_EVENTS.get(camel) if camel is not None else snake
+        require(grok_name is not None and (snake is None or snake == grok_name),
                 'Unknown or contradictory Grok event names')
+        name = grok_name
     else:
         require(not any(key in event for key in ('sessionId', 'promptId', 'hookEventName') + ANTIGRAVITY_KEYS),
                 'Wrong client adapter: camelCase envelopes require their matching --client and isolated registration')
@@ -174,7 +187,7 @@ def normalize(event, client):
                   'repo': repo, 'native_cwd': repo, 'turn_id': turn}, marker
 
 
-def normalize_request(request):
+def normalize_request(request: JSON) -> JSON:
     event = json.loads(request['payload'])
     raw_event_name = None
     if isinstance(event, dict):
@@ -202,7 +215,7 @@ def normalize_request(request):
             'event': {key: event[key] for key in ('backgroundTasks', 'sessionCrons', 'fullyIdle') if key in event}}
 
 
-def preclassify(parsed, client, binding, bindings_dir):
+def preclassify(parsed: JSON, client: str, binding: str | None, bindings_dir: str | None) -> JSON | None:
     """Return immediate native response dict when unenrolled/irrelevant, or None to invoke worker."""
     normalized = parsed['normalized']
     if normalized is None:
@@ -221,11 +234,12 @@ def preclassify(parsed, client, binding, bindings_dir):
     return None
 
 
-def read_bounded(timeout):
+def read_bounded(timeout: float) -> tuple[bytes, float]:
     """Bound native pipe ingestion within the evaluator deadline."""
     deadline = time.monotonic() + timeout
     fd = sys.stdin.fileno()
-    chunks, size = [], 0
+    chunks: list[bytes] = []
+    size = 0
     while True:
         remaining = deadline - time.monotonic()
         require(remaining > 0, 'Native input deadline exceeded')
@@ -239,7 +253,8 @@ def read_bounded(timeout):
         require(size <= MAX_REQUEST, 'Completion request too large')
 
 
-def supervise_line(hook_script, worker, blob, deadline):
+def supervise_line(hook_script: str | os.PathLike[str], worker: str, blob: bytes,
+                   deadline: float) -> tuple[JSON | None, str]:
     """Run one supervised worker; finish on one complete JSON line, never waiting for pipe EOF."""
     process = None
     out = bytearray()
@@ -250,6 +265,8 @@ def supervise_line(hook_script, worker, blob, deadline):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        # Popen with PIPE always provides both streams.
+        assert process.stdin is not None and process.stdout is not None
         wfd, rfd = process.stdin.fileno(), process.stdout.fileno()
         os.set_blocking(wfd, False)
         view = memoryview(blob)
@@ -288,7 +305,8 @@ def supervise_line(hook_script, worker, blob, deadline):
                 pass
             for stream in (process.stdin, process.stdout):
                 try:
-                    stream.close()
+                    if stream is not None:
+                        stream.close()
                 except OSError:
                     pass
             try:
@@ -306,7 +324,7 @@ def supervise_line(hook_script, worker, blob, deadline):
     return None, reason
 
 
-def extract_client(argv):
+def extract_client(argv: Sequence[str]) -> str | None:
     for index, token in enumerate(argv):
         if token == '--client' and index + 1 < len(argv):
             return argv[index + 1]
@@ -315,8 +333,8 @@ def extract_client(argv):
     return None
 
 
-def parse_native_args(argv):
-    opts = {'client': None, 'binding': None, 'bindings_dir': None, 'timeout': 5.0}
+def parse_native_args(argv: Sequence[str]) -> JSON:
+    opts: JSON = {'client': None, 'binding': None, 'bindings_dir': None, 'timeout': 5.0}
     it = iter(argv[1:])
     for token in it:
         if token in ('-h', '--help'):
@@ -328,12 +346,12 @@ def parse_native_args(argv):
             try:
                 val = next(it)
             except StopIteration:
-                raise FastDenied('argument ' + key + ': expected one argument')
+                raise FastDenied('argument ' + key + ': expected one argument') from None
         opts[name] = val
     try:
         opts['timeout'] = float(opts['timeout'])
     except (TypeError, ValueError):
-        raise FastDenied('invalid float value for --timeout')
+        raise FastDenied('invalid float value for --timeout') from None
     require(opts['client'] in CLIENTS, 'Explicit --client required')
     require(math.isfinite(opts['timeout']) and 0 < opts['timeout'] <= 5,
             'Native evaluator deadline must be at most 5 seconds; configure native timeout 10 or greater')
@@ -341,7 +359,7 @@ def parse_native_args(argv):
     return opts
 
 
-def finish_native(client, kind, result, reason):
+def finish_native(client: str | None, kind: str | None, result: JSON | None, reason: str) -> JSON:
     if isinstance(result, dict) and isinstance(result.get('output'), dict):
         return result['output']
     if isinstance(result, dict) and result.get('reason'):
@@ -351,9 +369,9 @@ def finish_native(client, kind, result, reason):
     return native_blocked(client, reason)
 
 
-def run_native_h2w(argv, hook_script):
+def run_native_h2w(argv: Sequence[str], hook_script: str | os.PathLike[str]) -> int:
     """H2w: in-process parse/normalize/binding-check under thread watchdog; 1 worker only if enrolled."""
-    state = {'client': extract_client(argv), 'kind': None}
+    state: JSON = {'client': extract_client(argv), 'kind': None}
     done = _thread.allocate_lock()
     done.acquire()
     try:
@@ -361,7 +379,7 @@ def run_native_h2w(argv, hook_script):
         state['client'] = opts['client']
         raw_bytes, deadline = read_bounded(opts['timeout'])
 
-        def fast():
+        def fast() -> None:
             try:
                 parsed = normalize_request({
                     'payload': raw_bytes.decode('utf-8'),

@@ -1,4 +1,6 @@
 """Explicit native hook registration; no client trust or ledger changes."""
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
@@ -7,18 +9,24 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+from typing import TYPE_CHECKING, Any
 
 from barline import core
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from barline.shapes import JSONObject
 
 CLIENTS = ('claude', 'codex', 'grok', 'antigravity')
 
 
-def absolute(value, label):
+def absolute(value: Any, label: str) -> Path:
     core.require(value and Path(value).is_absolute(), label + ' must be absolute')
     return Path(value).resolve()
 
 
-def defaults(client):
+def defaults(client: str) -> tuple[Path, Path]:
     core.require(client in CLIENTS, 'Explicit native client required')
     home = Path.home()
     config = {'claude': Path(os.environ.get('CLAUDE_CONFIG_DIR', home / '.claude')) / 'settings.json',
@@ -28,7 +36,7 @@ def defaults(client):
     return config, home / '.local/state/barline/bindings'
 
 
-def session_binding(directory, client, session_id):
+def session_binding(directory: str, client: str, session_id: str) -> Path:
     core.require(client in CLIENTS, 'Explicit native client required')
     core.require(isinstance(session_id, str) and session_id.strip(), 'Native session identity required')
     root = absolute(directory, 'Bindings directory')
@@ -36,7 +44,7 @@ def session_binding(directory, client, session_id):
     return root / (digest + '.json')
 
 
-def _option_value(args, name):
+def _option_value(args: Sequence[str], name: str) -> str | None:
     for index, token in enumerate(args):
         if token == name and index + 1 < len(args):
             return args[index + 1]
@@ -45,11 +53,11 @@ def _option_value(args, name):
     return None
 
 
-def _has_option(args, name):
+def _has_option(args: Sequence[str], name: str) -> bool:
     return any(token == name or token.startswith(name + '=') for token in args)
 
 
-def _native_args(command, allow_legacy=False):
+def _native_args(command: object, allow_legacy: bool = False) -> list[str] | None:
     if not isinstance(command, str):
         return None
     try:
@@ -65,19 +73,19 @@ def _native_args(command, allow_legacy=False):
     return None
 
 
-def _ours(command, client):
+def _ours(command: object, client: str) -> bool:
     # Identify Barline directory-mode registrations (hook.py, stop.py, or barline-hook),
     # while leaving arbitrary user wrappers and manual explicit --binding hooks untouched.
     args = _native_args(command, allow_legacy=True)
     return args is not None and _has_option(args, '--bindings-dir') and _option_value(args, '--client') == client
 
 
-def _explicit_binding(command, client):
+def _explicit_binding(command: object, client: str) -> bool:
     args = _native_args(command, allow_legacy=True)
     return args is not None and _has_option(args, '--binding') and _option_value(args, '--client') == client
 
 
-def _configure_antigravity(data, wanted, remove):
+def _configure_antigravity(data: JSONObject, wanted: JSONObject, remove: bool) -> None:
     for name, spec in list(data.items()):
         if isinstance(name, str) and name.startswith('$') and not isinstance(spec, dict):
             continue
@@ -112,7 +120,7 @@ def _configure_antigravity(data, wanted, remove):
             barline[event] = list(barline.get(event, [])) + [wanted]
 
 
-def _configure_grouped(client, data, wanted, remove):
+def _configure_grouped(client: str, data: JSONObject, wanted: JSONObject, remove: bool) -> None:
     hooks = data.get('hooks', {})
     core.require(isinstance(hooks, dict), 'Native hooks must be an object')
     removed_any = False
@@ -147,7 +155,8 @@ def _configure_grouped(client, data, wanted, remove):
         data['hooks'] = hooks
 
 
-def _plan(client, target, root, wanted, remove):
+def _plan(client: str, target: Path, root: Path, wanted: JSONObject,
+          remove: bool) -> tuple[bytes | None, JSONObject, bool, bool]:
     before = target.read_bytes() if target.exists() else None
     original = json.loads(before) if before is not None else {}
     core.require(isinstance(original, dict), 'Native config must be a JSON object')
@@ -161,7 +170,8 @@ def _plan(client, target, root, wanted, remove):
     return before, data, config_changed, config_changed or dir_missing
 
 
-def configure(client, config, directory, remove=False, apply=False):
+def configure(client: str, config: str | None, directory: str | None, remove: bool = False,
+              apply: bool = False) -> JSONObject:
     core.require(client in CLIENTS, 'Explicit native client required')
     default_config, default_directory = defaults(client)
     config = config or str(default_config)
@@ -189,7 +199,7 @@ def configure(client, config, directory, remove=False, apply=False):
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(lock_fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        before, data, config_changed, changed = _plan(client, target, root, wanted, remove)
+        _, data, config_changed, changed = _plan(client, target, root, wanted, remove)
         # An inaccessible/missing root is a configuration fault at runtime; install
         # creates it explicitly, without silently creating any enrollment.
         if not remove:

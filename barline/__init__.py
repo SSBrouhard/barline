@@ -5,7 +5,7 @@ import re as _re
 _FALLBACK_VERSION = "0.5.2"
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> str:
     if name != "__version__":
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     pyproject = _Path(__file__).resolve().parents[1] / "pyproject.toml"

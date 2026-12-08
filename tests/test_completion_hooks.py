@@ -167,7 +167,7 @@ class CompletionTests(CompletionFixture):
 
     def test_busy_missing_lock_and_unsupported_ledger_preserve_bytes(self):
         self.enroll()
-        with open(str(self.state) + '.lock', 'r') as lock:
+        with open(str(self.state) + '.lock') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             before = self.preserved()
             self.assertEqual(self.hook()['decision'], 'block')
@@ -620,7 +620,8 @@ class NativeProtocolTests(CompletionFixture):
         for field in ('backgroundTasks', 'sessionCrons'):
             for value in (None, {}, [{'id': 'task', 'type': 'shell', 'status': 'running'}]):
                 self.assertEqual(self.native('grok', self.event('grok', **{field: value}))['decision'], 'block')
-            payload=self.event('grok'); del payload[field]
+            payload=self.event('grok')
+            del payload[field]
             self.assertEqual(self.native('grok', payload)['decision'], 'block')
 
     def test_codex_synthetic_turns_preserve_rejection_not_handoff(self):
@@ -668,9 +669,12 @@ class NativeProtocolTests(CompletionFixture):
         self.assertLess(time.monotonic()-start,2)
         self.assertEqual(process.returncode,0)
         self.assertEqual(json.loads(process.stdout.read())['decision'],'block')
-        process.stdin.close(); process.stdout.close(); process.stderr.close()
+        process.stdin.close()
+        process.stdout.close()
+        process.stderr.close()
         self.enroll_native('codex')
-        bindir=self.root/'slow-bin'; bindir.mkdir()
+        bindir=self.root/'slow-bin'
+        bindir.mkdir()
         shim=bindir/'git'
         shim.write_text('#!'+sys.executable+'\nimport time\ntime.sleep(30)\n')
         shim.chmod(0o755)
@@ -725,7 +729,8 @@ class NativeProtocolTests(CompletionFixture):
         self.enroll_native('grok')
         self.accepted()
         for removed in ('hookEventName','hook_event_name'):
-            payload=self.event('grok'); del payload[removed]
+            payload=self.event('grok')
+            del payload[removed]
             self.assertEqual(self.native('grok',payload),{})
         self.assertEqual(self.native('grok',self.event('claude'))['decision'],'block')
         for client in ('claude','codex'):

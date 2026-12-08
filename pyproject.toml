@@ -40,8 +40,53 @@ Repository = "https://github.com/SSBrouhard/barline"
 Issues = "https://github.com/SSBrouhard/barline/issues"
 Changelog = "https://github.com/SSBrouhard/barline/releases"
 
+# Development tools (PEP 735): install with `python -m pip install --group dev` (pip 25.1+).
+# A dependency group never enters distribution metadata, so installed Barline keeps zero
+# requirements. Ruff and mypy minor releases add checks, so each is held to a minor series.
+[dependency-groups]
+dev = ["ruff>=0.17.6,<0.18", "mypy>=2.4.1,<2.5"]
+
 [tool.setuptools]
 packages = ["barline"]
 
 [tool.setuptools.package-data]
 barline = ["guidance/*.md"]
+
+[tool.mypy]
+# Barline runs on Python 3.10+, so type-check against 3.10 to catch newer-only syntax and APIs.
+python_version = "3.10"
+files = ["barline"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "RUF", "PLE", "TC"]
+ignore = [
+    "E501",    # The codebase wraps for readability, not to a hard column limit.
+    "RUF005",  # Concatenation and unpacking are both clear; no churn either way.
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The facade re-exports every historical name, including imported standard-library modules,
+# after making a script-run checkout importable.
+"barline/core.py" = ["F401", "E402"]
+# The native hook fast path must run before the full package imports.
+"barline/hook.py" = ["E402"]
+# Source-checkout compatibility entry points re-export their module after disabling bytecode.
+"{lean,recover}.py" = ["E402", "F403", "F405"]
+"hooks/stop.py" = ["E402", "F403", "F405"]
+# Tests load barline/core.py by file path before importing the package modules they patch.
+"tests/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+known-first-party = ["barline"]
