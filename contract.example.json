@@ -10,7 +10,7 @@
   "policy_sources": ["Read current AGENTS.md/CONTRIBUTING.md and record the relevant path and revision"],
   "checks": {
     "test": {
-      "argv": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+      "argv": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
       "timeout_seconds": 60,
       "expected_exit": 0
     }

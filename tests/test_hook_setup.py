@@ -438,6 +438,28 @@ class SessionSelectionTests(CompletionFixture):
         self.assertFalse(path.exists())
         self.assertEqual(self.native(self.event()), {})
 
+    def test_list_bindings_and_version(self):
+        ver = subprocess.run([sys.executable, '-B', str(HOOK), '--version'], capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn('barline-hook', ver.stdout)
+        self.assertEqual(self.command('enroll', client='codex', session='s-one')[0], 0)
+        self.assertEqual(self.command('enroll', client='claude', session='s-two')[0], 0)
+        # Retired bindings and .lock files are excluded; corrupt/dangling bindings are flagged.
+        self.assertEqual(self.command('unenroll', client='claude', session='s-two')[0], 0)
+        (self.directory / 'corrupt.json').write_text('{')
+        (self.directory / 'dangling.json').symlink_to(self.root / 'missing-target')
+        p = subprocess.run([sys.executable, '-B', str(HOOK), 'list', '--bindings-dir', str(self.directory)],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        statuses = {Path(item['binding']).name: item['status'] for item in data['sessions']}
+        self.assertEqual(statuses['corrupt.json'], 'corrupt')
+        self.assertEqual(statuses['dangling.json'], 'dangling')
+        ok_items = [item for item in data['sessions'] if item['status'] == 'ok']
+        self.assertEqual(len(ok_items), 1)
+        self.assertEqual(ok_items[0]['session_id'], 's-one')
+        self.assertEqual(ok_items[0]['client'], 'codex')
+
 
 if __name__ == '__main__':
     unittest.main()

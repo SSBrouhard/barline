@@ -15,7 +15,7 @@ Coding agents can report success after checking the wrong files, reusing an old 
 
 1. **Freeze a contract.** The lead writes down the goal, what must and must never happen, and the checks that prove it.
 2. **Run checks on the exact tree.** Each result is bound to HEAD, branch, index and every nonignored file. Any edit makes it stale.
-3. **Gate.** `gate` passes only when every check passed on the current tree and the lead assessed the goal as met. Otherwise it lists holds, each with the next step to take.
+3. **Gate.** `gate` passes (exit `0`) if and only if every check passed on the current tree, the lead assessed the goal as met, and no holds remain. Otherwise it lists holds, each with the next step to take.
 
 One lead owns the task and its ledger; specialist agents can help. Optional completion hooks let Antigravity, Claude Code, Codex CLI and Grok CLI consult the same gate before finishing.
 
@@ -82,6 +82,7 @@ A newer failed check also stops an older pass from reviving if the file returns 
 
 ## Beyond the basics
 
+- **Quick-start local fixes.** For a fast local bug fix (`rigor=quick`, `mode=local`), skip writing a contract file with `barline --state /tmp/s.json start --task fix --repo . --goal 'Fix parser' --check test='python3 -B -m unittest'` (auto-initializes the ledger), or pass `--contract -` via stdin. Set `BARLINE_STATE` to omit `--state`, and inspect ledgers or hook bindings with `barline tasks` and `barline-hook list`.
 - **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` says what to do.
 - **Rigor.** Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
 - **Role guidance.** `barline --state LEDGER brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.

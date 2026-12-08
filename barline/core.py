@@ -1113,21 +1113,79 @@ def brief(state, task, role):
     return "\n\n".join([header.rstrip()] + sections) + "\n"
 
 
+def _parse_inline_checks(specs, timeout):
+    require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
+            "Check timeout must be a positive finite number")
+    checks = {}
+    for index, raw in enumerate(specs, 1):
+        if "=" in raw:
+            name, cmd = raw.split("=", 1)
+            name = name.strip()
+        else:
+            name, cmd = ("check" if index == 1 else f"check-{index}"), raw
+        require(name and name not in checks, f"Duplicate or empty check name: {name}")
+        argv = shlex.split(cmd)
+        require(argv, f"Check {name} command cannot be empty")
+        checks[name] = {"argv": argv, "timeout_seconds": timeout}
+    return checks
+
+
+def _load_start_contract(a):
+    inline = bool(a.goal or a.check)
+    if a.contract is not None and inline:
+        raise Denied("Use either --contract or inline --goal/--check, not both")
+    if inline:
+        require(a.rigor == "quick" and a.mode == "local",
+                "Inline quick-start contracts are only for rigor=quick and mode=local; "
+                "pass a full --contract JSON file for standard, reviewed, or pr tasks")
+        require(a.goal and a.goal.strip(), "Inline quick-start requires --goal")
+        require(a.check, "Inline quick-start requires at least one --check")
+        goal = a.goal.strip()
+        return contract({
+            "goal": goal,
+            "owner_request": goal,
+            "mode": "local",
+            "rigor": "quick",
+            "deliverable": "change",
+            "must_happen": [goal],
+            "must_never": [],
+            "non_goals": [],
+            "policy_sources": ["inline quick contract"],
+            "checks": _parse_inline_checks(a.check, a.timeout),
+            "required_external": [],
+        }), True
+    require(a.contract is not None, "Pass --contract PATH (or - for stdin), or use inline --goal and --check")
+    raw = sys.stdin.read() if str(a.contract) == "-" else a.contract.read_text()
+    return contract(json.loads(raw)), False
+
+
 def parser():
+    from barline import __version__
+    shared_state = argparse.ArgumentParser(add_help=False)
+    shared_state.add_argument("--state", default=argparse.SUPPRESS, type=Path,
+                              help="One lead-owned session ledger OUTSIDE target repositories (or set BARLINE_STATE)")
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--state", required=True, type=Path, help="One lead-owned session ledger OUTSIDE target repositories")
+    p.add_argument("--version", action="version", version=f"barline {__version__}")
+    p.add_argument("--state", default=None, type=Path,
+                   help="One lead-owned session ledger OUTSIDE target repositories (or set BARLINE_STATE)")
     sp = p.add_subparsers(dest="command", required=True)
-    sp.add_parser("init")
-    observation = sp.add_parser("observe", help="Supervised read-only gate query; never saves the ledger")
+    sp.add_parser("init", parents=[shared_state])
+    sp.add_parser("tasks", parents=[shared_state], help="List tasks in a session ledger without writing")
+    observation = sp.add_parser("observe", parents=[shared_state], help="Supervised read-only gate query; never saves the ledger")
     observation.add_argument("--task", required=True)
     observation.add_argument("--timeout", type=float, default=5)
-    start = sp.add_parser("start")
+    start = sp.add_parser("start", parents=[shared_state])
     start.add_argument("--repo", required=True, type=Path)
-    start.add_argument("--contract", required=True, type=Path)
+    start.add_argument("--contract", type=Path, help="Contract JSON path, or - to read from stdin")
     start.add_argument("--task", required=True)
     start.add_argument("--follows", help="Preceding task replaced by this authorized material follow-up")
+    start.add_argument("--goal", help="Inline quick-start goal (local/quick only; auto-initializes ledger)")
+    start.add_argument("--check", action="append", help="Inline quick-start check NAME=CMD or CMD (repeatable)")
+    start.add_argument("--rigor", choices=RIGOR_ORDER, default="quick", help="Rigor for inline quick-start (quick only)")
+    start.add_argument("--mode", choices=("local", "pr"), default="local", help="Mode for inline quick-start (local only)")
+    start.add_argument("--timeout", type=float, default=120, help="Per-check timeout seconds for inline quick-start")
     for name in ("status", "gate", "run", "assess", "hypothesis", "park", "checkpoint", "durable", "resume", "receipt"):
-        x = sp.add_parser(name)
+        x = sp.add_parser(name, parents=[shared_state])
         x.add_argument("--task", required=True)
         if name == "run": x.add_argument("--check", required=True)
         if name == "assess":
@@ -1146,10 +1204,10 @@ def parser():
             x.add_argument("--head", required=True)
             x.add_argument("--result", choices=("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE"), required=True)
             x.add_argument("--verified-by", help="Named verification source actually consulted by the lead; do not infer from a claim")
-    guidance = sp.add_parser("brief", help="Read-only guidance for one task and role, for any host to pass on")
+    guidance = sp.add_parser("brief", parents=[shared_state], help="Read-only guidance for one task and role, for any host to pass on")
     guidance.add_argument("--task", required=True)
     guidance.add_argument("--role", choices=("lead", "child", "reviewer"), required=True)
-    diagnose = sp.add_parser("diagnose")
+    diagnose = sp.add_parser("diagnose", parents=[shared_state])
     diagnose.add_argument("--task", required=True)
     diagnose.add_argument("--new-evidence", required=True)
     return p
@@ -1195,7 +1253,13 @@ def _local_checks_pass(t, snap):
 
 
 def main(argv=None):
-    a = parser().parse_args(argv)
+    p = parser()
+    a = p.parse_args(argv)
+    if a.state is None:
+        env_state = os.environ.get("BARLINE_STATE", "").strip()
+        if not env_state:
+            p.error("the following arguments are required: --state (or set BARLINE_STATE)")
+        a.state = Path(env_state)
     if a.command == "observe":
         # Keep all traversal, JSON loading and Git work inside the bounded worker.
         sys.dont_write_bytecode = True
@@ -1211,6 +1275,26 @@ def main(argv=None):
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}), file=sys.stderr)
             return 2
     try:
+        if a.command == "tasks":
+            path, s = _read_session(a.state)
+            listing = []
+            for tid, task in s["tasks"].items():
+                c = task.get("contract", {}) if isinstance(task, dict) else {}
+                listing.append({
+                    "task": tid,
+                    "goal": c.get("goal"),
+                    "repo": task.get("repo"),
+                    "work_state": task.get("work_state"),
+                    "mode": c.get("mode"),
+                    "rigor": rigor(c),
+                    "deliverable": deliverable(c),
+                    "scope_outcome": task.get("scope_outcome"),
+                    "failed_hypotheses": task.get("failed_hypotheses"),
+                    "follows": task.get("follows"),
+                    "superseded_by": task.get("superseded_by"),
+                })
+            print(json.dumps({"session": str(path), "tasks": listing}, indent=2))
+            return 0
         if a.command in ("status", "gate"):
             # Read-only: never create dirs/locks, never mutate events or invalidate handoffs.
             _, s = _read_session(a.state)
@@ -1226,8 +1310,13 @@ def main(argv=None):
             return 0 if result["status"] == "PASS" else 1
         # Compute Git snapshots outside the ledger lock so concurrent tasks don't serialize on I/O.
         pre_snap = None
+        start_contract = None
+        auto_init = False
         guard_ctx = contextlib.nullcontext()
         if a.command == "start":
+            start_contract, auto_init = _load_start_contract(a)
+            if auto_init and not Path(a.state).resolve().exists():
+                _ensure_outside_git(a.state)
             pre_snap = snapshot(a.repo.resolve())
         elif a.command in ("assess", "receipt", "resume"):
             _, s0 = _read_session(a.state)
@@ -1244,7 +1333,11 @@ def main(argv=None):
             if a.command == "init":
                 s, result = _main_init(path)
             else:
-                s = json.loads(path.read_text())
+                if a.command == "start" and auto_init and not path.exists():
+                    s, _ = _main_init(path)
+                    s["events"].append({"event": "init", "time": time.time()})
+                else:
+                    s = json.loads(path.read_text())
                 require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
                         "Unsupported ledger version; preserve the original and review conversion before continuing")
                 if a.command == "start":
@@ -1252,7 +1345,7 @@ def main(argv=None):
                     require(a.task not in s["tasks"], "Task already exists")
                     repo = a.repo.resolve()
                     require(not path.is_relative_to(repo), "Session ledger must be outside repository")
-                    c = contract(json.loads(a.contract.read_text()))
+                    c = start_contract
                     preceding = None
                     if a.follows is not None:
                         require(a.follows in s["tasks"], "Preceding task does not exist")

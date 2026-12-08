@@ -23,9 +23,10 @@ if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'native':
     from barline._hook_fast import run_native_h2w
     raise SystemExit(run_native_h2w(sys.argv[1:], Path(__file__).resolve()))
 
+from barline import __version__ as _VERSION
 from barline import core as lean
 from barline import _hook_fast as _fast
-from barline.setup import CLIENTS, configure, session_binding
+from barline.setup import CLIENTS, configure, defaults, session_binding
 
 MAX_REQUEST = _fast.MAX_REQUEST
 blocked = _fast.blocked
@@ -407,6 +408,39 @@ def read_bounded(timeout):
         lean.require(size <= MAX_REQUEST, 'Completion request too large')
 
 
+def list_bindings(directory=None):
+    root = absolute(directory or str(defaults('codex')[1]), 'Bindings directory')
+    if not root.exists():
+        return {'bindings_dir': str(root), 'exists': False, 'sessions': []}
+    lean.require(root.is_dir(), 'Bindings directory is not a directory')
+    sessions = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith('.json') or '.retired-' in entry.name:
+            continue
+        item = {'binding': str(entry)}
+        if entry.is_symlink() and not entry.exists():
+            item['status'] = 'dangling'
+        else:
+            try:
+                data = json.loads(entry.read_bytes())
+                if isinstance(data, dict) and data.get('version') == 1:
+                    item.update(
+                        status='ok',
+                        client=data.get('client'),
+                        session_id=data.get('session_id'),
+                        task=data.get('task'),
+                        repo=data.get('repo'),
+                        state=data.get('state'),
+                        native_cwd=data.get('native_cwd'),
+                    )
+                else:
+                    item['status'] = 'corrupt'
+            except (OSError, ValueError, UnicodeError):
+                item['status'] = 'corrupt'
+        sessions.append(item)
+    return {'bindings_dir': str(root), 'exists': True, 'sessions': sessions}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == 'native':
@@ -423,7 +457,8 @@ def main(argv=None):
         return 0
     try:
         parser = SafeParser(description=__doc__)
-        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_native_fast', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor'))
+        parser.add_argument('--version', action='version', version=f'barline-hook {_VERSION}')
+        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_native_fast', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor', 'list'))
         parser.add_argument('--timeout', type=float, default=5, help='Evaluator deadline, below native hook timeout')
         parser.add_argument('--client', choices=CLIENTS)
         parser.add_argument('--binding')
@@ -440,7 +475,9 @@ def main(argv=None):
         args = parser.parse_args(argv)
         lean.require(math.isfinite(args.timeout) and 0 < args.timeout <= 60, 'Evaluator timeout must be between 0 and 60 seconds')
         lean.require(not (args.binding and args.bindings_dir), 'Choose --binding or --bindings-dir, not both')
-        if args.operation in ('install', 'uninstall', 'doctor'):
+        if args.operation == 'list':
+            result = list_bindings(args.bindings_dir)
+        elif args.operation in ('install', 'uninstall', 'doctor'):
             result = configure(args.client, args.config, args.bindings_dir,
                                remove=args.operation == 'uninstall', apply=args.apply and args.operation != 'doctor')
             result['operation'] = args.operation

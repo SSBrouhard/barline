@@ -189,7 +189,9 @@ def restore(archive, destination, task_id):
 
 
 def main():
+    from barline import __version__
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"barline-recover {__version__}")
     parser.add_argument("archive", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--task", required=True)

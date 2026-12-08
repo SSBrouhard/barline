@@ -6,12 +6,13 @@ The shared guard observes one explicitly enrolled native lead session and task. 
 
 ## Reversible setup
 
-`barline-hook` provides reversible `install`, `doctor`, `uninstall` and `unenroll` commands (plus `enroll`, below). Package installation alone never registers or activates hooks.
+`barline-hook` provides reversible `install`, `doctor`, `uninstall`, `list` and `unenroll` commands (plus `enroll`, below). Package installation alone never registers or activates hooks.
 
 ```sh
 barline-hook install --client codex              # preview only
 barline-hook install --client codex --apply      # explicitly register two hooks
 barline-hook doctor --client codex
+barline-hook list                                # inspect enrolled sessions
 barline-hook uninstall --client codex --apply    # remove only these registrations
 ```
 
@@ -79,19 +80,19 @@ App-server, ACP, sandboxed, and wrapper-app modes require their own loading, tru
 Use disposable task evidence and exact native identities, retire test enrollments
 after testing, and record the observed app/version/mode below before claiming support.
 
-`gate` and `status` retain their existing ledger-writing behavior. Hooks use the new read-only `observe` boundary instead:
+`status`, `gate`, `tasks`, `brief` and `observe` are all read-only. Hooks use the read-only `observe` boundary:
 
 ```sh
-python3 -B /absolute/path/to/lean.py --state /external/session.json observe --task exact-task --timeout 5
+barline --state /external/session.json observe --task exact-task --timeout 5
 ```
 
 This prints `decision: observed` plus the repaired gate result, or `decision: block` and an observation error. Exit 0 means an observation succeeded, not that the task passed. Unavailable observation exits 2. A successful observation can contain `validation: INCONCLUSIVE`, `FAIL` or `BLOCKED`.
 
-The evaluator opens the ledger's existing lock without creating it, takes a nonblocking shared lock, validates format 2 and the selected task, and compares full repository snapshots and ledger bytes before returning. Busy or missing locks, malformed evidence, unsupported versions, missing checkouts and changing views block observation. Git optional index refresh is disabled. File contents are stream-hashed with the existing fingerprint encoding, including branch, HEAD, modes, symlink targets and index changes.
+The evaluator opens the ledger's existing lock without creating it, reads the atomic ledger snapshot under a brief shared lock (releasing the lock before Git hashing), validates format 2 and the selected task, and compares full repository snapshots and per-task semantic ledger bytes before returning. Busy or missing locks, malformed evidence, unsupported versions, missing checkouts and changing views block observation. Read-only `status`/`gate` queries and writes to other tasks in the same ledger do not invalidate a task's recorded handoff. Git optional index refresh and repo hooks are disabled. File contents are stream-hashed with the `v2:` fingerprint encoding, including branch, HEAD, modes, symlink targets, stage entries and index changes.
 
 ## Shared operations
 
-`hooks/stop.py shared --timeout 5` accepts one JSON object on stdin and returns one JSON object on stdout with exit 0. This is the internal shared protocol, not a native client's hook response. Native completion adapters map every `block`, worker failure and timeout to their documented native blocking response. A recognized `UserPromptSubmit` always permits human input, including when turn recording fails; it never grants permission to complete. They must select a deadline below the native hook timeout, reserving startup and response headroom. The supervisor bounds the whole worker, including context/ledger JSON loading, file traversal and Git, and kills its owned process group at the deadline.
+`barline-hook shared --timeout 5` accepts one JSON object on stdin and returns one JSON object on stdout with exit 0. This is the internal shared protocol, not a native client's hook response. Native completion adapters parse, normalize and check directory-mode enrollment in-process under a hard thread watchdog (avoiding child spawns for unenrolled/irrelevant events and never re-wrapping raw payloads), spawning a single supervised worker only when an enrolled binding exists. Workers complete on a single JSON line rather than waiting for pipe EOF, so detached pipe holders cannot stall responses. Native adapters map every `Stop` `block`, worker failure and timeout to their documented native blocking response, while recognized `UserPromptSubmit`/`PreInvocation` failures always permit human input with diagnostic context where supported.
 
 For Python callers, use `supervise(request, timeout=5)`. `dispatch(request)` is the worker implementation and is not a safe unbounded hook entry point.
 
@@ -145,7 +146,7 @@ The core cannot authenticate lead-recorded acceptance, external verification or 
 
 ## Native command adapters
 
-`hooks/stop.py native --client antigravity|claude|codex|grok [--binding /external/context.json | --bindings-dir /external/bindings] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. For Claude, Codex and Grok, the adapter translates complete, valid pause, explicit handoff and not-applicable into `{}` and translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. For Antigravity, `Stop` translates allowed completion, valid pause, explicit handoff, irrelevant terminations and not-applicable into `{"decision":""}` and translates blocking conditions and errors into `{"decision":"continue","reason":"..."}` (the documented Antigravity signal to re-enter the loop). After native normalization recognizes a valid `UserPromptSubmit` or Antigravity `PreInvocation`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt: Claude/Codex receive diagnostic `additionalContext`, Antigravity receives a diagnostic `injectSteps` `systemMessage` without terminating, and Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. The input/normalization and evaluation workers share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
+`barline-hook native --client antigravity|claude|codex|grok [--binding /external/context.json | --bindings-dir /external/bindings] --timeout 5` reads one native event from stdin and prints only native response JSON, with exit 0. For Claude, Codex and Grok, the adapter translates complete, valid pause, explicit handoff and not-applicable into `{}` and translates nonpass, unavailable evidence, malformed input, identity mismatch, timeout and configuration errors into `{"decision":"block","reason":"..."}`. For Antigravity, `Stop` translates allowed completion, valid pause, explicit handoff, irrelevant terminations and not-applicable into `{"decision":""}` and translates blocking conditions and errors into `{"decision":"continue","reason":"..."}` (the documented Antigravity signal to re-enter the loop). After native normalization recognizes a valid `UserPromptSubmit` or Antigravity `PreInvocation`, binding, ledger, lock, identity-validation and worker-deadline failures permit that prompt: Claude/Codex receive diagnostic `additionalContext`, Antigravity receives a diagnostic `injectSteps` `systemMessage` without terminating, and Grok receives `{}` because it discards allowed prompt context. Unknown, malformed or wrong-client envelopes remain blocked. The input/normalization and evaluation workers share one total deadline, so JSON loading, input pipes and subprocess cleanup remain bounded. It never emits `continue: false`, which can override other native blocking hooks. Its evaluator budget includes pipe ingestion, JSON parsing, identity normalization, binding reads, observation and diagnostic context writes. Native registration must allow at least 10 seconds, leaving startup/cleanup/response headroom around the 5-second evaluator deadline.
 
 An omitted binding means the optional guard is not enrolled. An explicitly configured binding must exist and match. No latest-session discovery or automatic enrollment occurs. Native event kind and known child/fork metadata are checked before binding reads, including Codex children that share their parent's `session_id`. Unknown or malformed identity metadata blocks rather than selecting the parent. Child events, teardown, interruption and API-failure events return irrelevant allow responses (`{"decision":""}` for Antigravity `Stop`, `{}` otherwise), never a completion receipt. Grok `Stop` is applicable only for `reason: end_turn`; Antigravity `Stop` is applicable only for `terminationReason: NO_TOOL_CALL` (cancellation, error, invocation-cap and budget-cap terminations are treated as irrelevant so hooks never keep a terminated loop alive).
 
@@ -156,7 +157,7 @@ The identity fields are Antigravity `conversationId` (plus optional `turnId` if 
 Choose the exact task and the native lead session's identity from authoritative native session evidence. Create the external parent directory first, then enroll explicitly:
 
 ```sh
-python3 -B /absolute/path/to/barline/hooks/stop.py enroll \
+barline-hook enroll \
   --client codex --session-id ACTUAL_NATIVE_SESSION_ID \
   --repo /absolute/target-checkout --state /external/session.json \
   --task exact-task --binding /external/codex-binding.json
@@ -171,7 +172,7 @@ Register both `UserPromptSubmit` and `Stop`. The prompt event captures the nativ
 For a legitimate input request, progress update or external blocker, use the explicit command before ending the turn:
 
 ```sh
-python3 -B /absolute/path/to/barline/hooks/stop.py handoff \
+barline-hook handoff \
   --binding /external/codex-binding.json \
   --reason input --next 'Ask the owner for the missing decision'
 ```

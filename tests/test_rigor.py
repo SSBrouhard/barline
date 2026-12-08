@@ -4,6 +4,7 @@ Intent source: docs/reference.md, "Rigor, holds and proof", and review findings 
 """
 import importlib.util
 import json
+import os
 from pathlib import Path
 import time
 from unittest import mock
@@ -639,6 +640,52 @@ class RigorTests(unittest.TestCase):
         self.call("park", "--task", "one", "--next", "late note", code=2)
         self.call("hypothesis", "--task", "one", "--description", "late", "--result", "failed", code=2)
         self.call("diagnose", "--task", "one", "--new-evidence", "late evidence", code=2)
+
+    def test_quick_start_inline_auto_init_stdin_state_placement_env_tasks_and_version(self):
+        # --version works without --state.
+        ver = subprocess.run([sys.executable, "-B", str(CLI), "--version"], capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn("barline", ver.stdout)
+
+        # Inline quick-start auto-initializes a new ledger and accepts --state after the subcommand.
+        quick_state = self.root / "quick-session.json"
+        p = subprocess.run([
+            sys.executable, "-B", str(CLI), "start", "--state", str(quick_state),
+            "--task", "fix", "--repo", str(self.repo),
+            "--goal", "Fix off-by-one", "--check", f"test={sys.executable} -c 'print(1)'",
+        ], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(quick_state.is_file())
+        stored = json.loads(quick_state.read_text())["tasks"]["fix"]["contract"]
+        self.assertEqual(stored["rigor"], "quick")
+        self.assertEqual(stored["mode"], "local")
+        self.assertEqual(stored["checks"]["test"]["timeout_seconds"], 120)
+
+        # Inline quick-start refuses standard/reviewed/pr (requires full contract JSON).
+        for bad_flags in (["--rigor", "standard"], ["--rigor", "reviewed"], ["--mode", "pr"]):
+            bad = subprocess.run([
+                sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+                "--task", "bad", "--repo", str(self.repo), "--goal", "g", "--check", "t=true", *bad_flags,
+            ], capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+
+        # BARLINE_STATE env var lets commands omit --state, and `tasks` lists tasks without writing.
+        env = dict(os.environ, BARLINE_STATE=str(quick_state))
+        before = quick_state.read_bytes()
+        listing = subprocess.run([sys.executable, "-B", str(CLI), "tasks"], capture_output=True, text=True, env=env)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        tasks_data = json.loads(listing.stdout)
+        self.assertEqual([item["task"] for item in tasks_data["tasks"]], ["fix"])
+        self.assertEqual(quick_state.read_bytes(), before)
+
+        # --contract - reads contract JSON from stdin.
+        p_stdin = subprocess.run([
+            sys.executable, "-B", str(CLI), "start", "--task", "from-stdin",
+            "--repo", str(self.repo), "--contract", "-",
+        ], input=json.dumps(self.contract()), capture_output=True, text=True, env=env)
+        self.assertEqual(p_stdin.returncode, 0, p_stdin.stdout + p_stdin.stderr)
+        listing2 = json.loads(subprocess.check_output([sys.executable, "-B", str(CLI), "tasks"], text=True, env=env))
+        self.assertEqual([item["task"] for item in listing2["tasks"]], ["fix", "from-stdin"])
 
 
 if __name__ == "__main__":
