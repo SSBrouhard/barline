@@ -66,9 +66,9 @@ def _native_args(command, allow_legacy=False):
 
 
 def _ours(command, client):
-    # Identify only this native directory-mode registration, not arbitrary user
-    # wrappers or a manually registered explicit binding.
-    args = _native_args(command, allow_legacy=False)
+    # Identify Barline directory-mode registrations (hook.py, stop.py, or barline-hook),
+    # while leaving arbitrary user wrappers and manual explicit --binding hooks untouched.
+    args = _native_args(command, allow_legacy=True)
     return args is not None and _has_option(args, '--bindings-dir') and _option_value(args, '--client') == client
 
 
@@ -79,6 +79,8 @@ def _explicit_binding(command, client):
 
 def _configure_antigravity(data, wanted, remove):
     for name, spec in list(data.items()):
+        if isinstance(name, str) and name.startswith('$') and not isinstance(spec, dict):
+            continue
         core.require(isinstance(spec, dict), 'Antigravity hook definition must be an object: ' + str(name))
         removed_any = False
         for event in ('PreInvocation', 'Stop'):
@@ -113,6 +115,7 @@ def _configure_antigravity(data, wanted, remove):
 def _configure_grouped(client, data, wanted, remove):
     hooks = data.get('hooks', {})
     core.require(isinstance(hooks, dict), 'Native hooks must be an object')
+    removed_any = False
     for event in ('UserPromptSubmit', 'Stop'):
         groups = hooks.get(event, [])
         core.require(isinstance(groups, list), event + ' hooks must be an array')
@@ -125,6 +128,8 @@ def _configure_grouped(client, data, wanted, remove):
             core.require(remove or not any(_explicit_binding(entry.get('command'), client) for entry in entries),
                          'Manual explicit-binding Barline hook exists; review/remove it before directory-mode install')
             retained = [entry for entry in entries if not _ours(entry.get('command'), client)]
+            if len(retained) != len(entries):
+                removed_any = True
             if len(retained) == len(entries):
                 kept.append(group)
             elif retained:
@@ -136,7 +141,9 @@ def _configure_grouped(client, data, wanted, remove):
                 hooks[event] = kept
             else:
                 hooks.pop(event, None)
-    if hooks or 'hooks' in data:
+    if remove and removed_any and not hooks:
+        data.pop('hooks', None)
+    elif hooks or 'hooks' in data:
         data['hooks'] = hooks
 
 
@@ -193,8 +200,8 @@ def configure(client, config, directory, remove=False, apply=False):
             fd, name = tempfile.mkstemp(prefix='.barline-', dir=target.parent)
             try:
                 os.fchmod(fd, mode)
-                with os.fdopen(fd, 'w') as stream:
-                    json.dump(data, stream, indent=2)
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                    json.dump(data, stream, indent=2, ensure_ascii=False)
                     stream.write('\n')
                     stream.flush()
                     os.fsync(stream.fileno())

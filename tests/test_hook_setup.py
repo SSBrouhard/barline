@@ -126,6 +126,26 @@ class RegistrationTests(unittest.TestCase):
         self.assertTrue(any('--client claude' in command for command in commands), commands)
         self.assertTrue(any('--client codex' in command for command in commands), commands)
 
+    def test_install_replaces_legacy_dir_mode_and_uninstall_restores_clean_utf8_config(self):
+        # Legacy directory-mode registrations (barline-hook or hooks/stop.py) must be replaced, not duplicated.
+        for cmd in (
+            f'/opt/venv/bin/barline-hook native --client claude --bindings-dir {self.bindings} --timeout 5',
+            f'/usr/bin/python3 -B /src/barline/hooks/stop.py native --client claude --bindings-dir {self.bindings} --timeout 5',
+        ):
+            with self.subTest(cmd=cmd):
+                self.config.write_text(json.dumps({
+                    'label': 'caf\u00e9',
+                    'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': cmd, 'timeout': 10}]}]},
+                }, ensure_ascii=False), encoding='utf-8')
+                self.setup(apply=True)
+                raw = self.config.read_text(encoding='utf-8')
+                self.assertIn('caf\u00e9', raw)
+                data = json.loads(raw)
+                self.assertEqual(len(data['hooks']['Stop']), 1)
+                self.setup(remove=True, apply=True)
+                # Removing the only hook drops the emptied "hooks" key cleanly.
+                self.assertEqual(json.loads(self.config.read_text(encoding='utf-8')), {'label': 'caf\u00e9'})
+
 
 class AntigravityRegistrationTests(unittest.TestCase):
     def setUp(self):
@@ -202,6 +222,16 @@ class AntigravityRegistrationTests(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), before)
             self.setup(remove=True, apply=True)
             self.assertEqual(self.config.read_bytes(), before)
+
+    def test_antigravity_preserves_dollar_schema_metadata(self):
+        existing = {'$schema': 'https://antigravity.google/hooks.schema.json'}
+        self.config.write_text(json.dumps(existing))
+        self.setup(apply=True)
+        data = json.loads(self.config.read_text())
+        self.assertEqual(data['$schema'], existing['$schema'])
+        self.assertIn('barline', data)
+        self.setup(remove=True, apply=True)
+        self.assertEqual(json.loads(self.config.read_text()), existing)
 
 
 class SessionSelectionTests(CompletionFixture):
@@ -395,6 +425,18 @@ class SessionSelectionTests(CompletionFixture):
         (self.repo / 'source').write_text('target changed after checks')
         self.assertEqual(self.native(event)['decision'], 'block')
         self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_unenroll_recovers_when_binding_lock_is_missing(self):
+        _, result = self.command('enroll')
+        path = Path(result['binding'])
+        lock = Path(str(path) + '.lock')
+        lock.unlink()
+        # Hook stays fail-closed while lock is absent, but unenroll safely recovers.
+        self.assertEqual(self.native(self.event())['decision'], 'block')
+        code, un = self.command('unenroll')
+        self.assertEqual(code, 0, un)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.native(self.event()), {})
 
 
 if __name__ == '__main__':
