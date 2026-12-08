@@ -2,7 +2,6 @@
 """Optional completion guard shared policy. Native protocol adapters are separate."""
 from __future__ import annotations
 
-import argparse
 import contextlib
 import fcntl
 import json
@@ -13,7 +12,6 @@ import select
 import shlex
 import sys
 import time
-from typing import TYPE_CHECKING, Any, NoReturn
 
 # Importing the core must not create __pycache__ inside a target checkout.
 sys.dont_write_bytecode = True
@@ -23,6 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'native':
     from barline._hook_fast import run_native_h2w
     raise SystemExit(run_native_h2w(sys.argv[1:], Path(__file__).resolve()))
+
+import argparse
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from barline import __version__ as _VERSION
 from barline import _hook_fast as _fast
