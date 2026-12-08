@@ -8,9 +8,10 @@ import sys
 import tempfile
 import unittest
 
-from barline.setup import configure, session_binding
+from test_completion_hooks import HOOK, CompletionFixture
+
 from barline.core import Denied
-from test_completion_hooks import CompletionFixture, HOOK
+from barline.setup import configure, session_binding
 
 # Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
 # so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
@@ -364,7 +365,7 @@ class SessionSelectionTests(CompletionFixture):
         Path(str(relocated) + '.lock').touch()
         path.symlink_to(relocated)
         self.assertEqual(self.native(self.event())['decision'], 'block')
-        with open(str(relocated) + '.lock', 'r') as lock:
+        with open(str(relocated) + '.lock') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             busy_code, busy_result = self.command('unenroll')
             self.assertEqual(busy_code, 2, busy_result)

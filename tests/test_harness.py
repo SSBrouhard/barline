@@ -1,13 +1,13 @@
-import json
-import copy
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
+import json
 import os
+from pathlib import Path
 import re
 import signal
-from pathlib import Path
 import subprocess
 import sys
 import tarfile
@@ -24,6 +24,9 @@ CLI = Path(__file__).resolve().parents[1] / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_under_test", CLI.parent / "barline" / "core.py")
 HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
+# core.py re-exports; patch collaborators in the module that looks them up.
+from barline import checkpointing as CHECKPOINTING
+from barline import commands as COMMANDS
 
 
 class HarnessTests(unittest.TestCase):
@@ -379,7 +382,8 @@ class HarnessTests(unittest.TestCase):
         for _ in range(100):
             child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
                                          text=True).stdout.strip()
-            if not child_state or child_state.startswith("Z"): break
+            if not child_state or child_state.startswith("Z"):
+                break
             time.sleep(0.01)
         self.assertTrue(not child_state or child_state.startswith("Z"), child_state)
         self.assertEqual(self.gate()["validation"], "BLOCKED")
@@ -428,8 +432,10 @@ class HarnessTests(unittest.TestCase):
                 p.kill()
                 p.communicate(timeout=3)
             if group is not None:
-                try: os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError: pass
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_interrupt_terminates_check_and_records_uncertainty(self):
         self.setup_task("import time; time.sleep(10)", timeout=15)
@@ -450,7 +456,8 @@ class HarnessTests(unittest.TestCase):
             result = json.loads(stdout)
             self.assertEqual(result["status"], "BLOCKED")
             self.assertIn("interrupted", result["detail"])
-            with self.assertRaises(ProcessLookupError): os.kill(group, 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(group, 0)
             self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "Fixture accepted", code=2)
             self.assertEqual(self.gate()["validation"], "BLOCKED")
         finally:
@@ -458,8 +465,10 @@ class HarnessTests(unittest.TestCase):
                 p.kill()
                 p.communicate(timeout=3)
             if group is not None:
-                try: os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError: pass
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def test_concurrent_call_cannot_overwrite_same_ledger(self):
         # Under split-lock L1: overlapping checks on the same checkout are fenced by the
@@ -470,7 +479,8 @@ class HarnessTests(unittest.TestCase):
         self.addCleanup(lambda: p.poll() is None and p.kill())
         for _ in range(100):
             evidence = json.loads(self.state.read_text())["tasks"]["one"]["evidence"]
-            if evidence and evidence[-1].get("process_group"): break
+            if evidence and evidence[-1].get("process_group"):
+                break
             time.sleep(0.01)
         overlap = self.call("run", "--task", "one", "--check", "test", code=2)
         self.assertIn("already running", overlap["reason"])
@@ -648,7 +658,7 @@ class HarnessTests(unittest.TestCase):
                 disk = self.state.read_bytes()
                 output = self.root / (failure + ".tgz")
                 add = HARNESS.tarfile.TarFile.add
-                def moving_source(tar, name, *args, **kwargs):
+                def moving_source(tar, name, *args, add=add, **kwargs):
                     result = add(tar, name, *args, **kwargs)
                     if kwargs.get("arcname") == "worktree/source.txt":
                         (self.repo / "source.txt").write_text("changed while archiving")
@@ -675,7 +685,7 @@ class HarnessTests(unittest.TestCase):
             if Path(path).resolve() == output.resolve():
                 raise OSError("hash fault")
             return digest(path)
-        with mock.patch.object(HARNESS, "file_sha256", side_effect=failing_hash):
+        with mock.patch.object(CHECKPOINTING, "file_sha256", side_effect=failing_hash):
             with self.assertRaises(HARNESS.CheckpointPublished) as raised:
                 HARNESS.checkpoint(session, session["tasks"]["one"], output, "Continue")
         self.assertEqual(raised.exception.archive, str(output.resolve()))
@@ -691,7 +701,7 @@ class HarnessTests(unittest.TestCase):
         disk = self.state.read_bytes()
         output = self.root / "save-fault.tgz"
         stderr = io.StringIO()
-        with mock.patch.object(HARNESS, "save", side_effect=OSError("ledger save fault")):
+        with mock.patch.object(COMMANDS, "save", side_effect=OSError("ledger save fault")):
             with contextlib.redirect_stderr(stderr):
                 result = HARNESS.main(["--state", str(self.state), "checkpoint", "--task", "one",
                                        "--output", str(output), "--next", "Continue"])
@@ -1213,8 +1223,10 @@ class HarnessTests(unittest.TestCase):
                         p.kill()
                         p.communicate(timeout=3)
                     if group is not None:
-                        try: os.killpg(group, signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError): pass
+                        try:
+                            os.killpg(group, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
 
     def test_sigkill_orphan_fences_overlapping_run_via_inherited_lock(self):
         self.setup_task("import time; time.sleep(15)", timeout=20)
@@ -1239,8 +1251,10 @@ class HarnessTests(unittest.TestCase):
                 p.kill()
                 p.communicate(timeout=3)
             if group is not None:
-                try: os.killpg(group, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError): pass
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
 
     def test_read_only_status_gate_post_snapshot_failure_stdin_devnull_and_log_dirs(self):
         # status/gate never write ledger bytes or create dirs/locks on mistyped paths.

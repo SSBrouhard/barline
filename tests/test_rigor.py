@@ -6,12 +6,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import time
-from unittest import mock
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 # Barline annotates nonpassing gates and runs under GitHub Actions. These tests fail them on purpose,
 # so clear the flag to keep CI annotations for real failures; annotation tests set it explicitly.
@@ -22,6 +22,8 @@ CLI = ROOT / "lean.py"
 SPEC = importlib.util.spec_from_file_location("barline_core_rigor", ROOT / "barline" / "core.py")
 CORE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CORE)
+# core.py re-exports; patch collaborators where execution looks them up.
+from barline import execution as EXECUTION
 
 
 class RigorTests(unittest.TestCase):
@@ -159,7 +161,7 @@ class RigorTests(unittest.TestCase):
     def test_conflict_is_a_soft_hold_pointing_to_a_successor(self):
         self.start(self.contract())
         self.call("assess", "--task", "one", "--outcome", "conflict", "--evidence", "request changed")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "contract-conflict"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "contract-conflict")
         self.assertEqual(hold["kind"], "soft")
         self.assertIn("start --task NEW --follows one", hold["next"])
 
@@ -167,7 +169,7 @@ class RigorTests(unittest.TestCase):
         self.start(self.contract())
         for n in ("first cause", "second cause"):
             self.call("hypothesis", "--task", "one", "--description", n, "--result", "failed")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "hypotheses-exhausted"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "hypotheses-exhausted")
         self.assertEqual(hold["kind"], "soft")
         self.assertIn("diagnose --task one", hold["next"])
 
@@ -207,7 +209,7 @@ class RigorTests(unittest.TestCase):
         error = self.run_check(code=2)
         self.assertIn("failed twice on this exact tree", error["reason"])
         self.assertEqual(marker.read_text(), "xx")
-        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        spin = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin")
         self.assertEqual(spin["kind"], "soft")
         (self.repo / "source.txt").write_text("changed\n")
         self.run_check(code=1)
@@ -307,7 +309,7 @@ class RigorTests(unittest.TestCase):
     def test_paused_task_steps_name_the_admission_hold_first(self):
         self.start(self.contract())
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "check-missing"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "check-missing")
         self.assertTrue(hold["next"].startswith("First clear paused"), hold["next"])
 
     def test_non_object_contract_reports_faults(self):
@@ -327,7 +329,7 @@ class RigorTests(unittest.TestCase):
             if len(calls) == 2:
                 result = dict(result, fingerprint="moved")
             return result
-        with mock.patch.object(CORE, "snapshot", side_effect=flicker):
+        with mock.patch.object(EXECUTION, "snapshot", side_effect=flicker):
             e = CORE.execute(state, state["tasks"]["one"], "test", self.state, task_id="one")
         self.assertEqual(e["status"], "INCONCLUSIVE")
         self.assertEqual(len(e["runs"]), 1)
@@ -337,7 +339,7 @@ class RigorTests(unittest.TestCase):
         e = {}
         def slow_save(path, value):
             time.sleep(0.3)
-        with open(self.root / "log", "wb") as out, mock.patch.object(CORE, "save", side_effect=slow_save):
+        with open(self.root / "log", "wb") as out, mock.patch.object(EXECUTION, "save", side_effect=slow_save):
             rc, detail = CORE.launch([sys.executable, "-c", "import time; time.sleep(0.2)"], self.repo, out, 0.1,
                                      e, {}, self.state)
         self.assertIsNone(rc)
@@ -378,8 +380,8 @@ class RigorTests(unittest.TestCase):
             slow.append(True)
             return next(alive)
         with open(self.root / "log", "wb") as out, \
-                mock.patch.object(CORE, "group_alive", side_effect=group_alive), \
-                mock.patch.object(CORE, "save"), \
+                mock.patch.object(EXECUTION, "group_alive", side_effect=group_alive), \
+                mock.patch.object(EXECUTION, "save"), \
                 mock.patch.object(CORE.time, "sleep", side_effect=lambda seconds: real_sleep(0.3 if slow else seconds)):
             rc, detail = CORE.launch([sys.executable, "-c", "pass"], self.repo, out, 0.2, {}, {}, self.state)
         self.assertIsNone(rc)
@@ -456,7 +458,7 @@ class RigorTests(unittest.TestCase):
             seen.append(json.loads(state_path.read_text())["tasks"]["one"]["evidence"][-1]["runs"])
             return 0, ""
         s = json.loads(self.state.read_text())
-        with mock.patch.object(CORE, "launch", side_effect=launch):
+        with mock.patch.object(EXECUTION, "launch", side_effect=launch):
             CORE.execute(s, s["tasks"]["one"], "test", self.state, "one")
         self.assertEqual([len(runs) for runs in seen], [1, 2])
         self.assertIsNone(seen[0][0]["exit_code"])
@@ -480,7 +482,7 @@ class RigorTests(unittest.TestCase):
         self.run_check(code=1)
         self.run_check(code=1)
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "diagnose spin")
-        spin = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin"][0]
+        spin = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "spin")
         self.assertTrue(spin["next"].startswith("diagnose --task one"), spin["next"])
         self.call("diagnose", "--task", "one", "--new-evidence", "fixture reproducer shows a new cause")
         self.assertNotIn("spin", [h["code"] for h in self.call("gate", "--task", "one", code=1)["holds"]])
@@ -513,7 +515,7 @@ class RigorTests(unittest.TestCase):
         self.start(self.contract())
         self.call("checkpoint", "--task", "one", "--output", self.root / "cp.tar.gz", "--next", "pause")
         (self.repo / "source.txt").write_text("moved\n")
-        hold = [h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "paused"][0]
+        hold = next(h for h in self.call("gate", "--task", "one", code=1)["holds"] if h["code"] == "paused")
         self.assertTrue(hold["next"].startswith("Restore the checkpoint tree"), hold["next"])
 
     # R10, R11: briefs carry only matching guidance and never write the ledger.
@@ -766,7 +768,7 @@ class RigorTests(unittest.TestCase):
         holds = json.loads(gate.stdout)["holds"]
         lines = gate.stderr.splitlines()
         self.assertEqual(len(lines), len(holds))
-        for line, h in zip(lines, holds):
+        for line, h in zip(lines, holds, strict=True):
             self.assertTrue(line.startswith(f"::error title=Barline {h['code']}::{h['message']}. Next: "), line)
         quiet = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
         self.assertEqual(cli("gate", "--task", "fix", env=quiet).stderr, "")

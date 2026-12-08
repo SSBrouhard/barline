@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Optional completion guard shared policy. Native protocol adapters are separate."""
-import argparse
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json
 import math
 import os
 from pathlib import Path
-import signal
 import select
 import shlex
-import time
-import subprocess
 import sys
+import time
 
 # Importing the core must not create __pycache__ inside a target checkout.
 sys.dont_write_bytecode = True
@@ -23,9 +22,12 @@ if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'native':
     from barline._hook_fast import run_native_h2w
     raise SystemExit(run_native_h2w(sys.argv[1:], Path(__file__).resolve()))
 
+import argparse
+from typing import TYPE_CHECKING, Any, NoReturn
+
 from barline import __version__ as _VERSION
-from barline import core as lean
 from barline import _hook_fast as _fast
+from barline import core as lean
 from barline.setup import CLIENTS, configure, defaults, session_binding
 
 MAX_REQUEST = _fast.MAX_REQUEST
@@ -43,8 +45,13 @@ SNAKE_KEYS = _fast.SNAKE_KEYS
 normalize = _fast.normalize
 normalize_request = _fast.normalize_request
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
 
-def supervise(request, timeout=5, worker='_evaluate'):
+    from barline.shapes import HookBinding, JSONObject
+
+
+def supervise(request: JSONObject | str, timeout: float = 5, worker: str = '_evaluate') -> JSONObject:
     """Bound the whole evaluator, including context/ledger JSON, Git and hashing.
 
     Native callers must choose a deadline below their hook timeout, with headroom
@@ -63,35 +70,35 @@ def supervise(request, timeout=5, worker='_evaluate'):
     return result
 
 
-def required_text(value, description):
+def required_text(value: Any, description: str) -> str:
     lean.require(isinstance(value, str) and bool(value.strip()), description + ' required')
     return value
 
 
-def absolute(value, description):
+def absolute(value: Any, description: str) -> Path:
     path = Path(required_text(value, description))
     lean.require(path.is_absolute(), description + ' must be absolute')
     return path.resolve()
 
 
-def outside(path, observation):
+def outside(path: Path, observation: JSONObject) -> None:
     lean.require(not any(path.is_relative_to(Path(repo)) for repo in observation['repos']),
                  'Adapter context and lock must be outside every target checkout')
 
 
 @contextlib.contextmanager
-def context_lock(path, create=False):
+def context_lock(path: Path, create: bool = False) -> Iterator[None]:
     # Only explicit enrollment can create this lock. Subsequent operations never
     # turn a missing enrolled context into a new enrollment.
     with open(str(path) + '.lock', 'a' if create else 'r') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise lean.Denied('Adapter context is busy; retry the same event')
+            raise lean.Denied('Adapter context is busy; retry the same event') from None
         yield
 
 
-def validate_identity(request, context):
+def validate_identity(request: JSONObject, context: Any) -> None:
     lean.require(type(context.get('version')) is int and context['version'] == 1,
                  'Unsupported adapter context version')
     for field in ('client', 'session_id', 'role'):
@@ -106,7 +113,7 @@ def validate_identity(request, context):
     required_text(context.get('task'), 'Exact enrolled task')
     absolute(context.get('state'), 'Enrolled ledger')
     lean.require('turn_id' in context and (context['turn_id'] is None or
-                 isinstance(context['turn_id'], str) and bool(context['turn_id'].strip())),
+                 (isinstance(context['turn_id'], str) and bool(context['turn_id'].strip()))),
                  'Invalid native turn context')
     lean.require('handoff' in context and (context['handoff'] is None or isinstance(context['handoff'], dict)),
                  'Invalid handoff context')
@@ -118,14 +125,14 @@ def validate_identity(request, context):
             required_text(handoff.get(field), 'Handoff ' + field)
 
 
-def binding_identity(context):
+def binding_identity(context: HookBinding | JSONObject) -> JSONObject:
     identity = {key: context[key] for key in ('client', 'session_id', 'role', 'repo', 'state', 'task')}
     if 'native_cwd' in context:
         identity['native_cwd'] = context['native_cwd']
     return identity
 
 
-def decision(context, observation, turn_id):
+def decision(context: HookBinding | JSONObject, observation: JSONObject, turn_id: str | None) -> JSONObject:
     handoff = context.get('handoff')
     if isinstance(handoff, dict) and handoff.get('identity') == binding_identity(context) and turn_id and turn_id == context.get('turn_id') == handoff.get('turn_id') and all(
             handoff.get(key) == observation[key] for key in ('fingerprint', 'ledger_digest')):
@@ -149,7 +156,7 @@ def decision(context, observation, turn_id):
         '. Continue only already-authorized validation or explicitly record a progress, input or external-blocker handoff.')[:2000])
 
 
-def dispatch(request):
+def dispatch(request: Any) -> JSONObject:
     """Internal worker API. Native event filtering belongs before this boundary."""
     lean.require(isinstance(request, dict), 'Completion request must be an object')
     operation = request.get('operation', 'evaluate')
@@ -225,12 +232,12 @@ def dispatch(request):
 
 
 
-def handoff_command(binding):
+def handoff_command(binding: str) -> str:
     return shlex.join([sys.executable, '-B', str(Path(__file__).resolve()), 'handoff',
                        '--binding', str(binding), '--reason', 'input', '--next', 'Describe the next authorized action'])
 
 
-def native_dispatch(request):
+def native_dispatch(request: JSONObject) -> JSONObject:
     event = request['event']
     client = request['client']
     normalized = request['normalized']
@@ -319,7 +326,7 @@ def native_dispatch(request):
 
 
 
-def _extract_unenroll_repos(context, request):
+def _extract_unenroll_repos(context: Any, request: JSONObject) -> JSONObject:
     repos = None
     if isinstance(context, dict) and isinstance(context.get('client'), str) and isinstance(context.get('session_id'), str):
         lean.require(context['client'] == request['client'] and
@@ -336,7 +343,7 @@ def _extract_unenroll_repos(context, request):
     return {'repos': [str(absolute(repo, 'Target checkout')) for repo in repos]}
 
 
-def command_dispatch(request):
+def command_dispatch(request: JSONObject) -> JSONObject:
     if request['operation'] == 'unenroll':
         raw_binding = Path(required_text(request.get('binding'), 'Binding path'))
         lean.require(raw_binding.is_absolute(), 'Binding path must be absolute')
@@ -401,14 +408,15 @@ See docs/completion-hooks.md for setup and tested client versions."""
 
 
 class SafeParser(argparse.ArgumentParser):
-    def error(self, message):
+    def error(self, message: str) -> NoReturn:
         raise ValueError(message)
 
 
-def read_bounded(timeout):
+def read_bounded(timeout: float) -> tuple[str, float]:
     """Bound native pipe ingestion as well as parsing/observation."""
     deadline = time.monotonic() + timeout
-    chunks, size = [], 0
+    chunks: list[bytes] = []
+    size = 0
     while True:
         remaining = deadline - time.monotonic()
         lean.require(remaining > 0, 'Native input deadline exceeded')
@@ -422,7 +430,7 @@ def read_bounded(timeout):
         lean.require(size <= MAX_REQUEST, 'Completion request too large')
 
 
-def list_bindings(directory=None):
+def list_bindings(directory: str | None = None) -> JSONObject:
     root = absolute(directory or str(defaults('codex')[1]), 'Bindings directory')
     if not root.exists():
         return {'bindings_dir': str(root), 'exists': False, 'sessions': []}
@@ -431,7 +439,7 @@ def list_bindings(directory=None):
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith('.json') or '.retired-' in entry.name:
             continue
-        item = {'binding': str(entry)}
+        item: JSONObject = {'binding': str(entry)}
         if entry.is_symlink() and not entry.exists():
             item['status'] = 'dangling'
         else:
@@ -455,7 +463,7 @@ def list_bindings(directory=None):
     return {'bindings_dir': str(root), 'exists': True, 'sessions': sessions}
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == 'native':
         return _fast.run_native_h2w(argv, Path(__file__).resolve())
