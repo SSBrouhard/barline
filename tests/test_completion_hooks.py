@@ -152,6 +152,12 @@ class CompletionTests(CompletionFixture):
         (self.repo / 'source').write_text('changed\n')
         self.assertEqual(self.hook(turn_id='different')['decision'], 'block')
         self.hook('handoff', reason='external-blocker', next='Wait for access')
+        # Read-only status/gate and writes to another task must not invalidate this task's handoff.
+        self.lean('status', '--task', 'one')
+        self.assertEqual(self.hook(turn_id='different')['decision'], 'handoff')
+        self.lean('start', '--task', 'other', '--repo', self.repo, '--contract', self.contract)
+        self.lean('park', '--task', 'other', '--next', 'other task note')
+        self.assertEqual(self.hook(turn_id='different')['decision'], 'handoff')
         self.lean('park', '--task', 'one', '--next', 'unrelated ledger record')
         self.assertEqual(self.hook(turn_id='different')['decision'], 'block')
 
@@ -354,7 +360,7 @@ class CompletionTests(CompletionFixture):
         # Hold after the first complete snapshot. The mutation comes from an
         # independent writer, never the evaluator or Git itself.
         shim.write_text('#!' + sys.executable + '\nimport os,sys,time\n'
-                        + 'if sys.argv[-4:] == ["diff", "--cached", "--binary", "HEAD"] and not os.path.exists('
+                        + 'if "diff" in sys.argv and "--cached" in sys.argv and not os.path.exists('
                         + repr(str(ready)) + '):\n'
                         + ' open(' + repr(str(ready)) + ',"w").close()\n'
                         + ' while not os.path.exists(' + repr(str(proceed)) + '): time.sleep(.005)\n'

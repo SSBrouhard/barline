@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import signal
 import shutil
 import shlex
@@ -150,7 +151,7 @@ def snapshot(repo, readonly=False):
 
 def save(path, value):
     path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".lean-")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".barline-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(value, f, indent=2)
@@ -163,16 +164,60 @@ def save(path, value):
             os.unlink(tmp)
 
 
+def logs_dir(state_path):
+    state_path = Path(state_path)
+    if state_path.suffix == ".json":
+        return state_path.parent / (state_path.stem + "-logs")
+    return state_path.parent / (state_path.name + ".logs")
+
+
+def run_lock_path(state_path, repo):
+    state_path = Path(state_path).resolve()
+    digest = hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:12]
+    return state_path.parent / f".{state_path.name}.run-{digest}.lock"
+
+
 @contextlib.contextmanager
-def locked(path):
+def _flock(lockfile, mode, bound_ms, message, create=True):
+    with open(lockfile, "a" if create else "rb") as handle:
+        deadline = time.monotonic() + (bound_ms / 1000.0)
+        pause = 0.002
+        while True:
+            try:
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Denied(message)
+                time.sleep(min(pause * random.uniform(0.5, 1.5), max(0.0, deadline - time.monotonic())))
+                pause = min(pause * 2, 0.02)
+        yield handle
+
+
+@contextlib.contextmanager
+def locked(path, bound_ms=10000):
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path) + ".lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Denied("Lead ledger is busy; retry after the current atomic action")
+    with _flock(str(path) + ".lock", fcntl.LOCK_EX, bound_ms,
+                "Lead ledger is busy; retry after the current atomic action", create=True):
         yield path
+
+
+@contextlib.contextmanager
+def run_guard(state_path, repo):
+    lockfile = run_lock_path(state_path, repo)
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    with _flock(lockfile, fcntl.LOCK_EX, 0,
+                "A check is already running on this checkout (or its orphan is still alive)",
+                create=True) as handle:
+        yield handle
+
+
+def semantic_task_bytes(raw, task):
+    data = json.loads(raw)
+    require(type(data) is dict and type(data.get("tasks")) is dict and task in data["tasks"],
+            "Exact enrolled task is missing")
+    return json.dumps(data["tasks"][task], sort_keys=True).encode()
 
 
 def admit(task):
@@ -513,42 +558,41 @@ def observation_task(state, task, repo=None):
     """Validate exact task identity under its existing read-only ledger lock."""
     path = Path(state).resolve()
     # No mkdir, append-open or save: absence of the existing lock is unavailable.
-    with open(str(path) + ".lock", "rb") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Denied("Lead ledger is busy; retry observation after its atomic action")
+    # Release LOCK_SH right after reading the atomic file bytes so Git hashing never blocks writers.
+    with _flock(str(path) + ".lock", fcntl.LOCK_SH, 80,
+                "Lead ledger is busy; retry observation after its atomic action", create=False) as lock:
         raw = path.read_bytes()
-        s = json.loads(raw)
-        require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
-                "Unsupported ledger version; preserve it unchanged")
-        require(type(s.get("tasks")) is dict and task in s["tasks"], "Exact enrolled task is missing")
-        t = s["tasks"][task]
-        require(type(t) is dict, "Invalid task record")
-        legacy_shape(t["contract"])
-        require(t["work_state"] in ("ACTIVE", "PAUSED") and
-                t["scope_outcome"] in ("unknown", "not-met", "met") and
-                type(t["failed_hypotheses"]) is int and t["failed_hypotheses"] >= 0,
-                "Invalid task state")
-        require(type(t["evidence"]) is list and type(t["external"]) is list, "Invalid evidence records")
-        require(type(t.get("contract_conflicts", [])) is list and
-                ("superseded_by" not in t or isinstance(t["superseded_by"], str) and bool(t["superseded_by"])),
-                "Invalid task conflict or successor record")
-        for evidence in t["evidence"]:
-            require(evidence["check"] in t["contract"]["checks"] and
-                    evidence["status"] in ("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE") and
-                    isinstance(evidence["fingerprint"], str), "Invalid check evidence")
-        for receipt in t["external"]:
-            require(receipt["kind"] in t["contract"]["required_external"] and
-                    receipt["result"] in ("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE"),
-                    "Invalid external receipt")
-        target = Path(t["repo"]).resolve()
-        require(repo is None or target == Path(repo).resolve(), "Enrolled checkout differs from task")
-        repos = [str(Path(value["repo"]).resolve()) for value in s["tasks"].values()]
-        require(not any(path.is_relative_to(Path(root)) for root in repos),
-                "Ledger must be outside every target checkout")
-        require(target.is_dir(), "Enrolled checkout is unavailable")
-        yield path, raw, t, target, repos
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    s = json.loads(raw)
+    require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
+            "Unsupported ledger version; preserve it unchanged")
+    require(type(s.get("tasks")) is dict and task in s["tasks"], "Exact enrolled task is missing")
+    t = s["tasks"][task]
+    require(type(t) is dict, "Invalid task record")
+    legacy_shape(t["contract"])
+    require(t["work_state"] in ("ACTIVE", "PAUSED") and
+            t["scope_outcome"] in ("unknown", "not-met", "met") and
+            type(t["failed_hypotheses"]) is int and t["failed_hypotheses"] >= 0,
+            "Invalid task state")
+    require(type(t["evidence"]) is list and type(t["external"]) is list, "Invalid evidence records")
+    require(type(t.get("contract_conflicts", [])) is list and
+            ("superseded_by" not in t or isinstance(t["superseded_by"], str) and bool(t["superseded_by"])),
+            "Invalid task conflict or successor record")
+    for evidence in t["evidence"]:
+        require(evidence["check"] in t["contract"]["checks"] and
+                evidence["status"] in ("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE") and
+                isinstance(evidence["fingerprint"], str), "Invalid check evidence")
+    for receipt in t["external"]:
+        require(receipt["kind"] in t["contract"]["required_external"] and
+                receipt["result"] in ("PASS", "FAIL", "BLOCKED", "INCONCLUSIVE"),
+                "Invalid external receipt")
+    target = Path(t["repo"]).resolve()
+    require(repo is None or target == Path(repo).resolve(), "Enrolled checkout differs from task")
+    repos = [str(Path(value["repo"]).resolve()) for value in s["tasks"].values()]
+    require(not any(path.is_relative_to(Path(root)) for root in repos),
+            "Ledger must be outside every target checkout")
+    require(target.is_dir(), "Enrolled checkout is unavailable")
+    yield path, raw, t, target, repos
 
 
 def task_identity(state, task, repo):
@@ -576,10 +620,12 @@ def observe(state, task, repo=None):
                 # still need a truthful input/blocker handoff about its recovery.
                 pause_valid = False
         after = snapshot(target, readonly=True)
-        require(before == after and path.read_bytes() == raw,
+        task_before = semantic_task_bytes(raw, task)
+        task_after = semantic_task_bytes(path.read_bytes(), task)
+        require(before == after and task_before == task_after,
                 "Repository or ledger changed during observation; retry without starting duplicate checks")
         result.update(task=task, repo=str(target), state=str(path), repos=repos,
-                      ledger_digest=hashlib.sha256(raw).hexdigest(),
+                      ledger_digest=hashlib.sha256(task_before).hexdigest(),
                       failed_hypotheses=t["failed_hypotheses"], pause_valid=pause_valid,
                       next=t.get("next"))
         return result
@@ -598,17 +644,43 @@ def group_alive(group):
 def kill_group(group):
     try:
         os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
 
-def launch(argv, cwd, out, timeout, e, s, state_path):
+_SPAWN_GUARD = {"active": False, "pending": False}
+
+
+def _handle_term(signum, frame):
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    if _SPAWN_GUARD["active"]:
+        _SPAWN_GUARD["pending"] = True
+        return
+    raise KeyboardInterrupt
+
+
+def launch(argv, cwd, out, timeout, e, s, state_path, persist=None, fence_fd=None):
     """Run one owned process group; returns (exit code, interruption detail)."""
     deadline = time.monotonic() + timeout
-    p = subprocess.Popen(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    _SPAWN_GUARD["active"] = True
+    _SPAWN_GUARD["pending"] = False
     try:
+        p = subprocess.Popen(
+            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True, pass_fds=(fence_fd,) if fence_fd is not None else (),
+        )
+    finally:
+        _SPAWN_GUARD["active"] = False
+    try:
+        if _SPAWN_GUARD["pending"]:
+            _SPAWN_GUARD["pending"] = False
+            raise KeyboardInterrupt
         e["process_group"] = p.pid
-        save(state_path, s)
+        if persist is not None:
+            persist()
+        else:
+            save(state_path, s)
         rc = p.wait(timeout=max(0, deadline - time.monotonic()))
         if time.monotonic() > deadline:
             # Seen only after the deadline, so the run cannot be shown to have finished within it.
@@ -628,7 +700,7 @@ def launch(argv, cwd, out, timeout, e, s, state_path):
         kill_group(p.pid)
         p.wait()
         return None, "Timed out or interrupted; owned process group terminated"
-    except OSError:
+    except BaseException:
         kill_group(p.pid)
         p.wait()
         raise
@@ -647,7 +719,7 @@ def execute(s, t, name, state_path, task_id="TASK"):
             f"Spin: check {name} already failed twice on this exact tree. Change the tree before rerunning, "
             f"or checkpoint --task {task_id} and diagnose with new causal evidence")
     rid = f"check-{len(s['events'])}"
-    logs = state_path.parent / (state_path.stem + "-logs")
+    logs = logs_dir(state_path)
     logs.mkdir(exist_ok=True)
     log = logs / (rid + ".log")
     e = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
@@ -670,7 +742,6 @@ def execute(s, t, name, state_path, task_id="TASK"):
                 if runs is not None:
                     out.write(f"== run {index + 1} of {repeat} ==\n".encode())
                     out.flush()
-                if runs is not None:
                     # Saved with the process group, so a killed lead still leaves this run on record.
                     run_record = {"phase": "repeat", "exit_code": None,
                                   "detail": "Run started without a recorded completion"}
@@ -692,14 +763,128 @@ def execute(s, t, name, state_path, task_id="TASK"):
                 status = "PASS" if rc == expected else "FAIL"
     except OSError as exc:
         detail = str(exc)
+    except KeyboardInterrupt:
+        detail = "Timed out or interrupted; owned process group terminated"
     finally:
-        after = snapshot(t["repo"])
-        if before["fingerprint"] != after["fingerprint"]:
-            status, detail = "INCONCLUSIVE", "Check changed source; rerun after inspecting changes"
+        try:
+            after = snapshot(t["repo"])
+            if before["fingerprint"] != after["fingerprint"]:
+                status, detail = "INCONCLUSIVE", "Check changed source; rerun after inspecting changes"
+        except (Denied, OSError) as exc:
+            status, detail = "INCONCLUSIVE", f"Source could not be read after the check: {exc}"
         e.update(status=status, exit_code=rc, detail=detail)
         s["events"].append({"event": "check-finish", "id": rid, "status": status})
         save(state_path, s)
     return e
+
+
+def split_execute(state_path, task_id, name):
+    """Run a check without holding the ledger lock across Git hashing or subprocess execution."""
+    state_path = Path(state_path).resolve()
+    s0 = json.loads(state_path.read_bytes())
+    require(type(s0) is dict and type(s0.get("version")) is int and s0["version"] == 2,
+            "Unsupported ledger version; preserve the original and review conversion before continuing")
+    require(type(s0.get("tasks")) is dict and task_id in s0["tasks"], f"Task does not exist: {task_id}")
+    t0 = s0["tasks"][task_id]
+    admit(t0)
+    admit_contract(t0)
+    require(name in t0["contract"]["checks"], "Command is outside frozen contract")
+    c = t0["contract"]["checks"][name]
+    repo = t0["repo"]
+    timeout = c["timeout_seconds"]
+    expected = c.get("expected_exit", 0)
+    repeat = c.get("repeat", 1)
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGHUP, _handle_term)
+    try:
+        with run_guard(state_path, repo) as fence:
+            before = snapshot(repo)
+            logs = logs_dir(state_path)
+            logs.mkdir(exist_ok=True)
+            with locked(state_path) as path:
+                s = json.loads(path.read_bytes())
+                require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
+                        "Unsupported ledger version; preserve the original and review conversion before continuing")
+                t = s["tasks"][task_id]
+                admit(t)
+                admit_contract(t)
+                require(failures_on(t, name, before["fingerprint"]) < 2,
+                        f"Spin: check {name} already failed twice on this exact tree. Change the tree before rerunning, "
+                        f"or checkpoint --task {task_id} and diagnose with new causal evidence")
+                rid = f"check-{len(s['events'])}"
+                log = logs / (rid + ".log")
+                e = {"attempt_id": rid, "check": name, "status": "BLOCKED", "exit_code": None, "argv": c["argv"],
+                     "expected_exit": expected, "fingerprint": before["fingerprint"],
+                     "head": before["head"], "log": str(log),
+                     "detail": "Check started without a recorded completion; verify owned process before rerunning",
+                     "environment": {"python": sys.version.split()[0], "platform": sys.platform}, "time": time.time()}
+                runs = [] if "repeat" in c else None
+                if runs is not None:
+                    e["runs"] = runs
+                t["evidence"].append(e)
+                s["events"].append({"event": "check-start", "id": rid, "check": name})
+                save(path, s)
+
+            def persist():
+                with locked(state_path) as path:
+                    fresh = json.loads(path.read_bytes())
+                    rec = next(x for x in fresh["tasks"][task_id]["evidence"] if x.get("attempt_id") == rid)
+                    rec.update(e)
+                    save(path, fresh)
+
+            rc, status, detail = None, "BLOCKED", ""
+            try:
+                with log.open("wb") as out:
+                    for index in range(repeat):
+                        if runs is not None:
+                            out.write(f"== run {index + 1} of {repeat} ==\n".encode())
+                            out.flush()
+                            run_record = {"phase": "repeat", "exit_code": None,
+                                          "detail": "Run started without a recorded completion"}
+                            runs.append(run_record)
+                        rc, detail = launch(c["argv"], repo, out, timeout, e, None, state_path,
+                                            persist=persist, fence_fd=fence.fileno())
+                        if runs is not None:
+                            run_record["exit_code"] = rc
+                            if detail:
+                                run_record["detail"] = detail
+                            else:
+                                del run_record["detail"]
+                        if detail or rc != expected:
+                            break
+                        if index < repeat - 1 and snapshot(repo)["fingerprint"] != before["fingerprint"]:
+                            status, detail = "INCONCLUSIVE", "A repeat run changed the source; rerun after inspecting changes"
+                            break
+                    if not detail:
+                        status = "PASS" if rc == expected else "FAIL"
+            except OSError as exc:
+                detail = str(exc)
+            except KeyboardInterrupt:
+                detail = "Timed out or interrupted; owned process group terminated"
+            finally:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                try:
+                    after = snapshot(repo)
+                    if before["fingerprint"] != after["fingerprint"]:
+                        status, detail = "INCONCLUSIVE", "Check changed source; rerun after inspecting changes"
+                except (Denied, OSError) as exc:
+                    status, detail = "INCONCLUSIVE", f"Source could not be read after the check: {exc}"
+                e.update(status=status, exit_code=rc, detail=detail)
+                with locked(state_path, bound_ms=60000) as path:
+                    fresh = json.loads(path.read_bytes())
+                    rec = next(x for x in fresh["tasks"][task_id]["evidence"] if x.get("attempt_id") == rid)
+                    rec.update(e)
+                    fresh["events"].append({"event": "check-finish", "id": rid, "status": status})
+                    fresh["events"].append({"event": "run", "time": time.time()})
+                    save(path, fresh)
+        return e
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGHUP, prev_hup)
 
 
 def checkpoint_logs(s, stage):
@@ -866,7 +1051,8 @@ def brief(state, task, role):
         wanted = {"roles": role, "rigor": rigor(c), "deliverable": deliverable(c), "mode": c["mode"]}
         sections = [body for name, tags, body in guidance_sections()
                     if all("any" in tags[k] or wanted[k] in tags[k] for k in SELECTORS)]
-        require(path.read_bytes() == raw, "Ledger changed while reading; retry")
+        require(semantic_task_bytes(path.read_bytes(), task) == semantic_task_bytes(raw, task),
+                "Ledger changed while reading; retry")
     header = (f"# Barline brief: task {task}, role {role}\n\n"
               f"Rigor {wanted['rigor']}, deliverable {wanted['deliverable']}, mode {wanted['mode']}. "
               f"Goal: {c['goal']}\n")
@@ -915,6 +1101,15 @@ def parser():
     return p
 
 
+def _read_session(state_path):
+    path = Path(state_path).resolve()
+    s = json.loads(path.read_bytes())
+    require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
+            "Unsupported ledger version; preserve the original and review conversion before continuing")
+    require(type(s.get("tasks")) is dict, "Invalid ledger tasks")
+    return path, s
+
+
 def main(argv=None):
     a = parser().parse_args(argv)
     if a.command == "observe":
@@ -932,14 +1127,41 @@ def main(argv=None):
             print(json.dumps({"status": "BLOCKED", "reason": str(exc)}), file=sys.stderr)
             return 2
     try:
-        with locked(a.state) as path:
+        if a.command in ("status", "gate"):
+            # Read-only: never create dirs/locks, never mutate events or invalidate handoffs.
+            _, s = _read_session(a.state)
+            require(a.task in s["tasks"], f"Task does not exist: {a.task}")
+            result = gate(s["tasks"][a.task], task_id=a.task)
+            print(json.dumps(result, indent=2))
+            if a.command == "gate":
+                return 0 if result["validation"] == "PASS" else 1
+            return 0
+        if a.command == "run":
+            result = split_execute(a.state, a.task, a.check)
+            print(json.dumps(result, indent=2))
+            return 0 if result["status"] == "PASS" else 1
+        # Compute Git snapshots outside the ledger lock so concurrent tasks don't serialize on I/O.
+        pre_snap = None
+        guard_ctx = contextlib.nullcontext()
+        if a.command == "start":
+            pre_snap = snapshot(a.repo.resolve())
+        elif a.command in ("assess", "receipt", "resume"):
+            _, s0 = _read_session(a.state)
+            require(a.task in s0["tasks"], f"Task does not exist: {a.task}")
+            if a.command != "assess" or a.outcome != "conflict":
+                pre_snap = snapshot(s0["tasks"][a.task]["repo"])
+        elif a.command in ("checkpoint", "diagnose"):
+            path0, s0 = _read_session(a.state)
+            require(a.task in s0["tasks"], f"Task does not exist: {a.task}")
+            guard_ctx = run_guard(path0, s0["tasks"][a.task]["repo"])
+        with guard_ctx, locked(a.state) as path:
             if a.command == "init":
                 require(not path.exists(), "Session already exists; preserve its history")
                 s = {"version": 2, "tasks": {}, "events": []}
                 result = {"session": str(path), "version": s["version"]}
             else:
                 s = json.loads(path.read_text())
-                require(s.get("version") == 2,
+                require(type(s) is dict and type(s.get("version")) is int and s["version"] == 2,
                         "Unsupported ledger version; preserve the original and review conversion before continuing")
                 if a.command == "start":
                     require(a.task not in s["tasks"], "Task already exists")
@@ -964,7 +1186,7 @@ def main(argv=None):
                                 "Follow-up must keep the operation deliverable and its readback")
                         require(set(preceding["contract"]["required_external"]) <= set(c["required_external"]),
                                 "Follow-up must retain required external obligations")
-                    snap = snapshot(repo)
+                    snap = pre_snap if pre_snap is not None else snapshot(repo)
                     s["tasks"][a.task] = {"repo": str(repo), "contract": c, "base": snap,
                         "work_state": "ACTIVE",
                         "scope_outcome": "unknown", "scope_fingerprint": None, "evidence": [], "external": [],
@@ -974,6 +1196,7 @@ def main(argv=None):
                         preceding["superseded_by"] = a.task
                     result = {"task": a.task, "head": snap["head"], "goal": c["goal"]}
                 elif a.command == "diagnose":
+                    require(a.task in s["tasks"], f"Task does not exist: {a.task}")
                     t = s["tasks"][a.task]
                     require(t["work_state"] == "PAUSED", "Checkpoint before diagnosis")
                     require(a.new_evidence.strip() and a.new_evidence not in t.get("diagnoses", []), "New causal evidence required")
@@ -983,11 +1206,9 @@ def main(argv=None):
                     result = {"new_evidence": a.new_evidence, "history": t["hypotheses"],
                               "assurance": "Lead-recorded evidence, not automatically verified"}
                 else:
+                    require(a.task in s["tasks"], f"Task does not exist: {a.task}")
                     t = s["tasks"][a.task]
-                    if a.command in ("status", "gate"):
-                        result = gate(t, task_id=a.task)
-                    elif a.command == "run": result = execute(s, t, a.check, path, task_id=a.task)
-                    elif a.command == "assess":
+                    if a.command == "assess":
                         require(a.evidence.strip(), "Acceptance or conflict evidence required")
                         if a.outcome == "met":
                             require(not t.get("contract_conflicts") and not t.get("superseded_by"),
@@ -995,10 +1216,12 @@ def main(argv=None):
                             admit_contract(t)
                         if a.outcome == "conflict":
                             t.setdefault("contract_conflicts", []).append({"evidence": a.evidence, "time": time.time()})
+                            result = gate(t, task_id=a.task)
                         else:
+                            snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
                             t.update(scope_outcome=a.outcome, scope_evidence=a.evidence,
-                                     scope_fingerprint=snapshot(t["repo"])["fingerprint"])
-                        result = gate(t, task_id=a.task)
+                                     scope_fingerprint=snap["fingerprint"])
+                            result = gate(t, now=snap, task_id=a.task)
                     elif a.command == "hypothesis":
                         require(a.description not in [h["description"] for h in t["hypotheses"]], "Hypothesis already recorded")
                         t["hypotheses"].append({"description": a.description, "result": a.result})
@@ -1009,13 +1232,14 @@ def main(argv=None):
                         result = {"parked": a.next}
                     elif a.command == "checkpoint": result = checkpoint(s, t, a.output, a.next)
                     elif a.command == "durable":
+                        require("checkpoint" in t, "Task has no checkpoint")
                         cp = t["checkpoint"]
-                        require(hashlib.sha256(Path(cp["path"]).read_bytes()).hexdigest() == cp["sha256"], "Archive changed")
+                        require(file_sha256(cp["path"]) == cp["sha256"], "Archive changed")
                         cp.update(durability="operator-confirmed", location=a.location)
                         result = cp
                     elif a.command == "resume":
                         require(t["work_state"] == "PAUSED", "Only paused work can resume")
-                        snap = snapshot(t["repo"])
+                        snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
                         require(a.expect == snap["fingerprint"] == t["checkpoint_snapshot"]["fingerprint"],
                                 "Checkpoint tree differs; reconcile before resume")
                         require(t["checkpoint"]["durability"] == "operator-confirmed", "Persistent checkpoint receipt required")
@@ -1023,7 +1247,7 @@ def main(argv=None):
                         t["work_state"] = "ACTIVE"
                         result = {"work_state": "ACTIVE", "next": t["next"]}
                     elif a.command == "receipt":
-                        snap = snapshot(t["repo"])
+                        snap = pre_snap if pre_snap is not None else snapshot(t["repo"])
                         require(a.kind in t["contract"]["required_external"], "Receipt is outside required external checks")
                         require(a.head == snap["head"], "External receipt must match candidate HEAD")
                         if a.verified_by:
@@ -1032,7 +1256,7 @@ def main(argv=None):
                         t["external"].append({"kind": a.kind, "reference": a.reference, "head": a.head,
                                               "fingerprint": snap["fingerprint"], "verified_by": a.verified_by,
                                               "result": a.result, "assurance": "Lead-recorded external verification; CLI does not fetch or authenticate source"})
-                        result = gate(t, task_id=a.task)
+                        result = gate(t, now=snap, task_id=a.task)
             s["events"].append({"event": a.command, "time": time.time()})
             try:
                 save(path, s)
@@ -1041,8 +1265,6 @@ def main(argv=None):
                     raise CheckpointPublished(result["archive"], result["sha256"], exc) from exc
                 raise
             print(json.dumps(result, indent=2))
-            if a.command == "gate": return 0 if result["validation"] == "PASS" else 1
-            if a.command == "run": return 0 if result["status"] == "PASS" else 1
             return 0
     except (Denied, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         error = {"status": "BLOCKED", "reason": str(exc)}

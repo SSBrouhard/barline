@@ -443,6 +443,8 @@ class HarnessTests(unittest.TestCase):
                 except ProcessLookupError: pass
 
     def test_concurrent_call_cannot_overwrite_same_ledger(self):
+        # Under split-lock L1: overlapping checks on the same checkout are fenced by the
+        # per-checkout run lock, while concurrent metadata writes merge without lost updates.
         self.setup_task("import time; time.sleep(0.8)", timeout=3)
         p = subprocess.Popen([sys.executable, str(CLI), "--state", str(self.state), "run",
                               "--task", "one", "--check", "test"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -451,15 +453,15 @@ class HarnessTests(unittest.TestCase):
             evidence = json.loads(self.state.read_text())["tasks"]["one"]["evidence"]
             if evidence and evidence[-1].get("process_group"): break
             time.sleep(0.01)
-        during = self.state.read_bytes()
-        self.assertIn("busy", self.call("assess", "--task", "one", "--outcome", "met",
-                                        "--evidence", "Competing write", code=2)["reason"])
-        self.assertEqual(self.state.read_bytes(), during)
+        overlap = self.call("run", "--task", "one", "--check", "test", code=2)
+        self.assertIn("already running", overlap["reason"])
+        self.call("park", "--task", "one", "--next", "Concurrent note")
         stdout, stderr = p.communicate(timeout=5)
         self.assertEqual(p.returncode, 0, stdout + stderr)
         s = json.loads(self.state.read_text())
         self.assertEqual(len(s["tasks"]["one"]["evidence"]), 1)
-        self.assertEqual(s["tasks"]["one"]["scope_outcome"], "unknown")
+        self.assertEqual(s["tasks"]["one"]["evidence"][0]["status"], "PASS")
+        self.assertEqual(s["tasks"]["one"]["parked"], ["Concurrent note"])
 
     def test_linked_checkpoint_preserves_whole_session_logs(self):
         c = self.setup_task()
@@ -1123,6 +1125,103 @@ class HarnessTests(unittest.TestCase):
                             str(v1_arc), str(v1_dest), "--task", "legacy"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(json.loads(p.stdout)["fingerprint"], v1_fp)
+
+    def test_sigterm_and_sighup_terminate_check_group_and_record_finish(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                self.state = self.root / f"sig-{sig.name}.json"
+                self.setup_task("import time; time.sleep(15)", timeout=20)
+                p = subprocess.Popen([sys.executable, "-B", str(CLI), "--state", str(self.state),
+                                      "run", "--task", "one", "--check", "test"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                group = None
+                try:
+                    for _ in range(200):
+                        evidence = json.loads(self.state.read_text())["tasks"]["one"]["evidence"]
+                        if evidence and evidence[-1].get("process_group"):
+                            group = evidence[-1]["process_group"]
+                            break
+                        time.sleep(0.01)
+                    self.assertIsNotNone(group)
+                    p.send_signal(sig)
+                    stdout, stderr = p.communicate(timeout=4)
+                    self.assertEqual(p.returncode, 1, stdout + stderr)
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(group, 0)
+                    state = json.loads(self.state.read_text())
+                    self.assertEqual(state["tasks"]["one"]["evidence"][-1]["status"], "BLOCKED")
+                    self.assertTrue(any(ev.get("event") == "check-finish" for ev in state["events"]))
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.communicate(timeout=3)
+                    if group is not None:
+                        try: os.killpg(group, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError): pass
+
+    def test_sigkill_orphan_fences_overlapping_run_via_inherited_lock(self):
+        self.setup_task("import time; time.sleep(15)", timeout=20)
+        p = subprocess.Popen([sys.executable, "-B", str(CLI), "--state", str(self.state),
+                              "run", "--task", "one", "--check", "test"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        group = None
+        try:
+            for _ in range(200):
+                evidence = json.loads(self.state.read_text())["tasks"]["one"]["evidence"]
+                if evidence and evidence[-1].get("process_group"):
+                    group = evidence[-1]["process_group"]
+                    break
+                time.sleep(0.01)
+            self.assertIsNotNone(group)
+            p.kill()
+            p.communicate(timeout=3)
+            err = self.call("run", "--task", "one", "--check", "test", code=2)
+            self.assertIn("already running", err["reason"])
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=3)
+            if group is not None:
+                try: os.killpg(group, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError): pass
+
+    def test_read_only_status_gate_post_snapshot_failure_stdin_devnull_and_log_dirs(self):
+        # status/gate never write ledger bytes or create dirs/locks on mistyped paths.
+        self.setup_task("import sys; data = sys.stdin.read(); print(len(data))")
+        before = self.state.read_bytes()
+        self.call("status", "--task", "one")
+        self.call("gate", "--task", "one", code=1)
+        self.assertEqual(self.state.read_bytes(), before)
+        missing_dir = self.root / "nonexistent-dir"
+        p = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(missing_dir / "s.json"),
+                            "status", "--task", "one"], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertFalse(missing_dir.exists())
+
+        # Check reading stdin gets immediate EOF (stdin=DEVNULL) instead of hanging on an open pipe.
+        proc = subprocess.Popen([sys.executable, "-B", str(CLI), "--state", str(self.state),
+                                 "run", "--task", "one", "--check", "test"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=4)
+            self.assertEqual(proc.returncode, 0, stdout + stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        # Non-colliding log dirs for session.json vs session.other.
+        self.assertNotEqual(HARNESS.logs_dir(self.root / "session.json"),
+                            HARNESS.logs_dir(self.root / "session.other"))
+
+        # Post-run snapshot failure records INCONCLUSIVE + check-finish instead of stranding BLOCKED.
+        self.state = self.root / "post-fail.json"
+        self.setup_task("import pathlib, subprocess; d = pathlib.Path('nested'); d.mkdir(); "
+                        "subprocess.check_call(['git', '-C', str(d), 'init', '-q']); (d / 'a').write_text('x')")
+        res = self.run_check(code=1)
+        self.assertEqual(res["status"], "INCONCLUSIVE")
+        self.assertIn("could not be read", res["detail"].lower())
+        state = json.loads(self.state.read_text())
+        self.assertTrue(any(ev.get("event") == "check-finish" for ev in state["events"]))
 
 
 if __name__ == "__main__":
