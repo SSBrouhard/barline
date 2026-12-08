@@ -4,6 +4,7 @@ Intent source: docs/reference.md, "Rigor, holds and proof", and review findings 
 """
 import importlib.util
 import json
+import os
 from pathlib import Path
 import time
 from unittest import mock
@@ -137,9 +138,12 @@ class RigorTests(unittest.TestCase):
         self.assertTrue(all(h["kind"] == "fixed" for h in holds.values()))
         self.assertEqual(holds["check-missing"]["next"], "run --task one --check test")
         self.assertIn("receipt --task one --kind independent-review", holds["external-missing"]["next"])
-        self.assertIn("assess --task one --outcome met", holds["scope-unassessed"]["next"])
+        self.assertTrue(holds["scope-unassessed"]["next"].startswith("First clear check-missing"))
         self.assertEqual(gate["passing"], [])
         self.assertTrue(gate["reasons"])
+        self.run_check()
+        holds_after = {h["code"]: h for h in self.call("gate", "--task", "one", code=1)["holds"]}
+        self.assertIn("assess --task one --outcome met", holds_after["scope-unassessed"]["next"])
 
     def test_passing_lists_checks_that_pass_on_this_tree(self):
         self.start(self.contract())
@@ -388,7 +392,8 @@ class RigorTests(unittest.TestCase):
             "exit_code": 0, "argv": c["checks"]["test"]["argv"], "expected_exit": 0, "fingerprint": fingerprint,
             "head": self.head(), "log": str(self.root / "old.log"), "detail": "", "environment": {}, "time": 0})
         self.state.write_text(json.dumps(state))
-        gate = self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "accepted")
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "accepted", code=2)
+        gate = self.call("gate", "--task", "one", code=1)
         self.assertNotEqual(gate["validation"], "PASS")
         self.assertEqual(gate["missing"], ["test"])
 
@@ -541,6 +546,188 @@ class RigorTests(unittest.TestCase):
     # R12: the always-loaded guide stays short.
     def test_agent_guide_stays_within_word_cap(self):
         self.assertLessEqual(len((ROOT / "AGENT.md").read_text().split()), 1200)
+
+    def test_gate_never_passes_with_holds_and_assess_met_is_gated(self):
+        self.start(self.contract())
+        # assess met refused before checks pass.
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "too early", code=2)
+        self.run_check()
+        # assess met refused when hypotheses exhausted; gate cannot PASS either.
+        for n in ("cause 1", "cause 2"):
+            self.call("hypothesis", "--task", "one", "--description", n, "--result", "failed")
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "exhausted", code=2)
+        gate = self.call("gate", "--task", "one", code=1)
+        self.assertEqual(gate["validation"], "BLOCKED")
+        self.assertIn("hypotheses-exhausted", [h["code"] for h in gate["holds"]])
+        # Even if assessed before exhausting or pausing, gate never returns PASS/exit 0 while holds exist.
+        self.start(self.contract(), task="two")
+        self.run_check(task="two")
+        self.call("assess", "--task", "two", "--outcome", "met", "--evidence", "verified")
+        self.assertEqual(self.call("gate", "--task", "two")["validation"], "PASS")
+        cp = self.root / "two.tgz"
+        self.call("checkpoint", "--task", "two", "--output", cp, "--next", "paused work")
+        paused_gate = self.call("gate", "--task", "two", code=1)
+        self.assertEqual(paused_gate["validation"], "BLOCKED")
+        self.assertEqual([h["code"] for h in paused_gate["holds"]], ["paused"])
+        self.call("assess", "--task", "two", "--outcome", "met", "--evidence", "while paused", code=2)
+        # Deleted archive blocks resume even after durable confirmation.
+        self.call("durable", "--task", "two", "--location", "receipt")
+        cp.unlink()
+        self.call("resume", "--task", "two", "--expect", paused_gate["fingerprint"], code=2)
+
+    def test_external_receipt_does_not_revive_on_tree_revert(self):
+        self.start(self.contract(deliverable="operation", required_external=["operation-readback"]))
+        self.run_check()
+        self.call("assess", "--task", "one", "--outcome", "met", "--evidence", "verified")
+        head = self.head()
+        self.call("receipt", "--task", "one", "--kind", "operation-readback",
+                  "--reference", "https://example.invalid/1", "--head", head,
+                  "--result", "PASS", "--verified-by", "live check")
+        self.assertEqual(self.call("gate", "--task", "one")["validation"], "PASS")
+        (self.repo / "source.txt").write_text("changed\n")
+        self.call("receipt", "--task", "one", "--kind", "operation-readback",
+                  "--reference", "https://example.invalid/2", "--head", head,
+                  "--result", "FAIL", "--verified-by", "live check")
+        (self.repo / "source.txt").write_text("original\n")
+        self.run_check()
+        gate = self.call("gate", "--task", "one", code=1)
+        self.assertEqual(gate["validation"], "BLOCKED")
+        self.assertIn("external-missing", [h["code"] for h in gate["holds"]])
+
+    def test_mutating_failure_still_counts_toward_spin(self):
+        c = self.contract("import pathlib, sys; pathlib.Path('gen.txt').write_text('x'); sys.exit(1)")
+        self.start(c)
+        self.assertEqual(self.run_check(code=1)["status"], "INCONCLUSIVE")
+        (self.repo / "gen.txt").unlink()
+        self.assertEqual(self.run_check(code=1)["status"], "INCONCLUSIVE")
+        (self.repo / "gen.txt").unlink()
+        err = self.run_check(code=2)
+        self.assertIn("failed twice", err["reason"])
+
+    def test_strict_validation_rejects_blank_inputs_bad_ledger_and_superseded_mutations(self):
+        # Weak contract fields rejected.
+        bad_c = self.contract(goal="   ", owner_request=123, policy_sources=42, must_happen=None)
+        err = self.start(bad_c, code=2)
+        self.assertGreaterEqual(len(err["faults"]), 4)
+        # Invalid task IDs rejected.
+        c_path = self.root / "bad-task-contract.json"
+        c_path.write_text(json.dumps(self.contract()))
+        for bad_id in ("", "   ", "-flag", "../escape", "a/b"):
+            self.call("start", f"--task={bad_id}", "--repo", self.repo, "--contract", c_path, code=2)
+        # Non-dict ledger returns exit 2 JSON, never AttributeError traceback.
+        bad_state = self.root / "bad.json"
+        bad_state.write_text("[]")
+        p = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(bad_state), "status", "--task", "one"],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(json.loads(p.stderr)["status"], "BLOCKED")
+        # init inside git repo refused.
+        p_in = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(self.repo / "inside.json"), "init"],
+                              capture_output=True, text=True)
+        self.assertEqual(p_in.returncode, 2)
+        self.assertFalse((self.repo / "inside.json").exists())
+        # Blank next/location/description and whitespace-padded duplicate diagnosis rejected.
+        self.start(self.contract())
+        self.call("hypothesis", "--task", "one", "--description", "   ", "--result", "failed", code=2)
+        self.call("park", "--task", "one", "--next", "   ", code=2)
+        self.call("checkpoint", "--task", "one", "--output", self.root / "blank.tgz", "--next", "   ", code=2)
+        self.call("checkpoint", "--task", "one", "--output", self.root / "ok.tgz", "--next", "valid pause")
+        self.call("durable", "--task", "one", "--location", "   ", code=2)
+        self.call("diagnose", "--task", "one", "--new-evidence", "root cause")
+        self.call("diagnose", "--task", "one", "--new-evidence", "root cause  ", code=2)
+        # Superseded task refuses further mutations.
+        self.start(self.contract(owner_request="owner follow-up"), task="two", follows="one")
+        self.call("park", "--task", "one", "--next", "late note", code=2)
+        self.call("hypothesis", "--task", "one", "--description", "late", "--result", "failed", code=2)
+        self.call("diagnose", "--task", "one", "--new-evidence", "late evidence", code=2)
+
+    def test_quick_start_inline_auto_init_stdin_state_placement_env_tasks_and_version(self):
+        # --version works without --state.
+        ver = subprocess.run([sys.executable, "-B", str(CLI), "--version"], capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn("barline", ver.stdout)
+
+        # Inline quick-start auto-initializes a new ledger and accepts --state after the subcommand.
+        quick_state = self.root / "quick-session.json"
+        p = subprocess.run([
+            sys.executable, "-B", str(CLI), "start", "--state", str(quick_state),
+            "--task", "fix", "--repo", str(self.repo),
+            "--goal", "Fix off-by-one", "--check", f"test={sys.executable} -c 'print(1)'",
+        ], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(quick_state.is_file())
+        stored = json.loads(quick_state.read_text())["tasks"]["fix"]["contract"]
+        self.assertEqual(stored["rigor"], "quick")
+        self.assertEqual(stored["mode"], "local")
+        self.assertEqual(stored["checks"]["test"]["timeout_seconds"], 120)
+
+        # Inline quick-start refuses standard/reviewed/pr (requires full contract JSON).
+        for bad_flags in (["--rigor", "standard"], ["--rigor", "reviewed"], ["--mode", "pr"]):
+            bad = subprocess.run([
+                sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+                "--task", "bad", "--repo", str(self.repo), "--goal", "g", "--check", "t=true", *bad_flags,
+            ], capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+
+        # BARLINE_STATE env var lets commands omit --state, and `tasks` lists tasks without writing.
+        env = dict(os.environ, BARLINE_STATE=str(quick_state))
+        before = quick_state.read_bytes()
+        listing = subprocess.run([sys.executable, "-B", str(CLI), "tasks"], capture_output=True, text=True, env=env)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        tasks_data = json.loads(listing.stdout)
+        self.assertEqual([item["task"] for item in tasks_data["tasks"]], ["fix"])
+        self.assertEqual(quick_state.read_bytes(), before)
+
+        # --contract - reads contract JSON from stdin.
+        p_stdin = subprocess.run([
+            sys.executable, "-B", str(CLI), "start", "--task", "from-stdin",
+            "--repo", str(self.repo), "--contract", "-",
+        ], input=json.dumps(self.contract()), capture_output=True, text=True, env=env)
+        self.assertEqual(p_stdin.returncode, 0, p_stdin.stdout + p_stdin.stderr)
+        listing2 = json.loads(subprocess.check_output([sys.executable, "-B", str(CLI), "tasks"], text=True, env=env))
+        self.assertEqual([item["task"] for item in listing2["tasks"]], ["fix", "from-stdin"])
+
+        # Bare --check CMD containing '=' is not misparsed as NAME=CMD.
+        p_eq = subprocess.run([
+            sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+            "--task", "eq-check", "--repo", str(self.repo),
+            "--goal", "Handle = in command", "--check", f"{sys.executable} -c 'x=1; print(x)'",
+        ], capture_output=True, text=True)
+        self.assertEqual(p_eq.returncode, 0, p_eq.stdout + p_eq.stderr)
+        self.assertIn("check", json.loads(quick_state.read_text())["tasks"]["eq-check"]["contract"]["checks"])
+
+        # --rigor/--mode/--timeout with --contract are refused instead of silently ignored.
+        c_file = self.root / "explicit.json"
+        c_file.write_text(json.dumps(self.contract()))
+        p_mix = subprocess.run([
+            sys.executable, "-B", str(CLI), "--state", str(quick_state), "start",
+            "--task", "mix", "--repo", str(self.repo), "--contract", str(c_file), "--rigor", "reviewed",
+        ], capture_output=True, text=True)
+        self.assertEqual(p_mix.returncode, 2)
+
+        # status/gate never refresh .git/index (readonly=True prevents index.lock races with running checks).
+        idx = self.repo / ".git" / "index"
+        (self.repo / "source.txt").touch()
+        idx_before = (idx.stat().st_mtime_ns, idx.read_bytes())
+        subprocess.check_call([sys.executable, "-B", str(CLI), "--state", str(quick_state),
+                               "status", "--task", "fix"], stdout=subprocess.DEVNULL)
+        self.assertEqual((idx.stat().st_mtime_ns, idx.read_bytes()), idx_before)
+
+        # `tasks` returns clean exit 2 JSON on non-dict task records.
+        corrupt_state = self.root / "corrupt-tasks.json"
+        corrupt_state.write_text(json.dumps({"version": 2, "tasks": {"bad": []}, "events": []}))
+        p_corrupt = subprocess.run([sys.executable, "-B", str(CLI), "--state", str(corrupt_state), "tasks"],
+                                   capture_output=True, text=True)
+        self.assertEqual(p_corrupt.returncode, 2)
+        self.assertEqual(json.loads(p_corrupt.stderr)["status"], "BLOCKED")
+
+        # Importing barline stays lazy: importlib.metadata is not loaded until __version__ is read.
+        lazy_check = subprocess.check_output([
+            sys.executable, "-B", "-c",
+            f"import sys; sys.path.insert(0, {str(ROOT)!r}); import barline; "
+            "print('importlib.metadata' in sys.modules)"
+        ], text=True).strip()
+        self.assertEqual(lazy_check, "False")
 
 
 if __name__ == "__main__":

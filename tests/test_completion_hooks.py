@@ -152,6 +152,12 @@ class CompletionTests(CompletionFixture):
         (self.repo / 'source').write_text('changed\n')
         self.assertEqual(self.hook(turn_id='different')['decision'], 'block')
         self.hook('handoff', reason='external-blocker', next='Wait for access')
+        # Read-only status/gate and writes to another task must not invalidate this task's handoff.
+        self.lean('status', '--task', 'one')
+        self.assertEqual(self.hook(turn_id='different')['decision'], 'handoff')
+        self.lean('start', '--task', 'other', '--repo', self.repo, '--contract', self.contract)
+        self.lean('park', '--task', 'other', '--next', 'other task note')
+        self.assertEqual(self.hook(turn_id='different')['decision'], 'handoff')
         self.lean('park', '--task', 'one', '--next', 'unrelated ledger record')
         self.assertEqual(self.hook(turn_id='different')['decision'], 'block')
 
@@ -354,7 +360,7 @@ class CompletionTests(CompletionFixture):
         # Hold after the first complete snapshot. The mutation comes from an
         # independent writer, never the evaluator or Git itself.
         shim.write_text('#!' + sys.executable + '\nimport os,sys,time\n'
-                        + 'if sys.argv[-4:] == ["diff", "--cached", "--binary", "HEAD"] and not os.path.exists('
+                        + 'if "diff" in sys.argv and "--cached" in sys.argv and not os.path.exists('
                         + repr(str(ready)) + '):\n'
                         + ' open(' + repr(str(ready)) + ',"w").close()\n'
                         + ' while not os.path.exists(' + repr(str(proceed)) + '): time.sleep(.005)\n'
@@ -816,6 +822,100 @@ class NativeProtocolTests(CompletionFixture):
             self.assertEqual(self.native('antigravity', bad)['decision'], 'continue')
         for other in ('claude', 'codex', 'grok'):
             self.assertEqual(self.native(other, self.event('antigravity'))['decision'], 'block')
+
+    def test_h2w_large_valid_prompts_and_pathological_payloads_under_1mib(self):
+        # Re-wrapping raw JSON inside {'payload': raw} used to push valid >344 KiB emoji or
+        # >512 KiB CJK / escaped-quote prompts past MAX_REQUEST even when unenrolled.
+        bdir = self.root / 'unenrolled-bindings'
+        bdir.mkdir()
+        for label, extra_text in (
+            ('cjk-600k', '\u4e2d' * 200_000),      # 600 KiB UTF-8, would expand to 1.2 MiB with \uXXXX
+            ('emoji-400k', '\U0001f680' * 100_000), # 400 KiB UTF-8, would expand to 1.2 MiB
+            ('quotes-600k', '"' * 300_000),         # 600 KiB escaped quotes
+        ):
+            with self.subTest(label=label):
+                payload = self.event('claude', 'UserPromptSubmit', prompt=extra_text)
+                raw = json.dumps(payload, ensure_ascii=False)
+                self.assertLess(len(raw.encode('utf-8')), 1024 * 1024)
+                p = subprocess.run([sys.executable, '-B', str(HOOK), 'native', '--client', 'claude',
+                                    '--bindings-dir', str(bdir), '--timeout', '4'],
+                                   input=raw, capture_output=True, text=True, timeout=8)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(json.loads(p.stdout), {})
+        # Deeply nested JSON fails closed cleanly without hanging or crashing.
+        deep = '[' * 2000 + ']' * 2000
+        self.assertEqual(self.native('claude', deep)['decision'], 'block')
+
+    def test_h2w_killpg_permission_error_and_lookup_error_never_block_prompts(self):
+        self.enroll_native('claude')
+        for exc_code in ('PermissionError(1, "EPERM")', 'ProcessLookupError(3, "ESRCH")'):
+            with self.subTest(exc=exc_code):
+                inj = self.root / ('inj-' + exc_code.split('(')[0])
+                inj.mkdir(exist_ok=True)
+                (inj / 'sitecustomize.py').write_text(
+                    'import os\n'
+                    f'def fake_killpg(pid, sig): raise {exc_code}\n'
+                    'os.killpg = fake_killpg\n'
+                )
+                env = dict(os.environ, PYTHONPATH=str(inj))
+                prompt_res = self.native('claude', self.event('claude', 'UserPromptSubmit'), timeout=2, env=env)
+                self.assert_prompt_allowed('claude', prompt_res)
+
+    def test_h2w_watchdog_bounds_hung_bindings_dir_stat(self):
+        bdir = self.root / 'hung-bindings'
+        bdir.mkdir()
+        inj = self.root / 'inj-stat'
+        inj.mkdir()
+        (inj / 'sitecustomize.py').write_text(
+            'import time\n'
+            'from pathlib import Path\n'
+            'orig_is_dir = Path.is_dir\n'
+            'def slow_is_dir(self):\n'
+            f'    if str(self) == {str(bdir.resolve())!r}: time.sleep(5)\n'
+            '    return orig_is_dir(self)\n'
+            'Path.is_dir = slow_is_dir\n'
+        )
+        env = dict(os.environ, PYTHONPATH=str(inj))
+        start = time.monotonic()
+        p_stop = subprocess.run([sys.executable, '-B', str(HOOK), 'native', '--client', 'claude',
+                                 '--bindings-dir', str(bdir), '--timeout', '0.4'],
+                                input=json.dumps(self.event('claude', 'Stop')),
+                                capture_output=True, text=True, env=env, timeout=3)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(p_stop.returncode, 0, p_stop.stderr)
+        self.assertEqual(json.loads(p_stop.stdout)['decision'], 'block')
+        self.assertIn('deadline', json.loads(p_stop.stdout)['reason'].lower())
+        # Prompt event hitting watchdog still fails open with diagnostic context.
+        start = time.monotonic()
+        p_prompt = subprocess.run([sys.executable, '-B', str(HOOK), 'native', '--client', 'claude',
+                                   '--bindings-dir', str(bdir), '--timeout', '0.4'],
+                                  input=json.dumps(self.event('claude', 'UserPromptSubmit')),
+                                  capture_output=True, text=True, env=env, timeout=3)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(p_prompt.returncode, 0, p_prompt.stderr)
+        self.assert_prompt_allowed('claude', json.loads(p_prompt.stdout), 'deadline')
+
+    def test_h2w_detached_pipe_holder_does_not_block_completion_or_prompts(self):
+        # A detached grandchild retaining stdout must not stall line-delimited worker completion.
+        self.enroll_native('claude')
+        self.accepted()
+        inj = self.root / 'inj-pipe-holder'
+        inj.mkdir()
+        (inj / 'sitecustomize.py').write_text(
+            'import os, subprocess, sys\n'
+            'if "_native_fast" in sys.argv:\n'
+            '    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], '
+            'stdout=sys.stdout.fileno(), start_new_session=True, close_fds=False)\n'
+        )
+        env = dict(os.environ, PYTHONPATH=str(inj))
+        start = time.monotonic()
+        res_stop = self.native('claude', self.event('claude', 'Stop'), timeout=2, env=env)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(res_stop, {})
+        start = time.monotonic()
+        res_prompt = self.native('claude', self.event('claude', 'UserPromptSubmit'), timeout=2, env=env)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assert_prompt_allowed('claude', res_prompt)
 
 
 if __name__ == '__main__':

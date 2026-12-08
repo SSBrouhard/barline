@@ -17,26 +17,31 @@ import sys
 # Importing the core must not create __pycache__ inside a target checkout.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Fast-path native hook invocations before importing barline.core/setup/argparse.
+if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == 'native':
+    from barline._hook_fast import run_native_h2w
+    raise SystemExit(run_native_h2w(sys.argv[1:], Path(__file__).resolve()))
+
+from barline import __version__ as _VERSION
 from barline import core as lean
-from barline.setup import CLIENTS, configure, session_binding
+from barline import _hook_fast as _fast
+from barline.setup import CLIENTS, configure, defaults, session_binding
 
-MAX_REQUEST = 1024 * 1024
-
-
-def blocked(reason):
-    return {'decision': 'block', 'reason': str(reason)[:2000]}
-
-
-def native_blocked(client, reason):
-    if client == 'antigravity':
-        return {'decision': 'continue', 'reason': str(reason)[:2000]}
-    return blocked(reason)
-
-
-def native_allow(client, event_name=None):
-    if client == 'antigravity' and event_name == 'Stop':
-        return {'decision': ''}
-    return {}
+MAX_REQUEST = _fast.MAX_REQUEST
+blocked = _fast.blocked
+native_blocked = _fast.native_blocked
+native_allow = _fast.native_allow
+prompt_unavailable = _fast.prompt_unavailable
+IRRELEVANT = _fast.IRRELEVANT
+GROK_EVENTS = _fast.GROK_EVENTS
+ANTIGRAVITY_IRRELEVANT = _fast.ANTIGRAVITY_IRRELEVANT
+ANTIGRAVITY_STOP_IRRELEVANT = _fast.ANTIGRAVITY_STOP_IRRELEVANT
+ANTIGRAVITY_KEYS = _fast.ANTIGRAVITY_KEYS
+GROK_KEYS = _fast.GROK_KEYS
+SNAKE_KEYS = _fast.SNAKE_KEYS
+normalize = _fast.normalize
+normalize_request = _fast.normalize_request
 
 
 def supervise(request, timeout=5, worker='_evaluate'):
@@ -48,47 +53,14 @@ def supervise(request, timeout=5, worker='_evaluate'):
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 60:
         return blocked('Evaluator timeout must be finite and between 0 and 60 seconds')
     payload = request if isinstance(request, str) else json.dumps(request)
-    if len(payload.encode()) > MAX_REQUEST:
+    blob = payload.encode('utf-8')
+    if len(blob) > MAX_REQUEST:
         return blocked('Completion request too large')
-    process = None
-    group_killed = False
-    try:
-        process = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), worker],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True)
-        try:
-            stdout, stderr = process.communicate(payload, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            group_killed = True
-            # A misbehaving executable may have detached a descendant retaining
-            # a pipe. Cleanup must not consume the response serialization budget.
-            try:
-                process.communicate(timeout=.2)
-            except subprocess.TimeoutExpired:
-                process.stdout.close()
-                process.stderr.close()
-            return blocked('Observation deadline exceeded; retry observation or use an explicit handoff after access recovers')
-        if process.returncode:
-            return blocked('Evaluator unavailable; inspect configuration and retry observation')
-        if len(stdout.encode()) > MAX_REQUEST:
-            return blocked('Observation response too large; inspect task records before retrying')
-        result = json.loads(stdout)
-        if not isinstance(result, dict) or 'decision' not in result:
-            return blocked('Invalid evaluator response')
-        return result
-    except (OSError, ValueError, RecursionError) as exc:
-        return blocked('Evaluator unavailable: ' + str(exc))
-    finally:
-        # The evaluator owns this group. Clean any descendant retaining a pipe or
-        # outliving its parent, including on interruption of the hook process.
-        if process is not None:
-            if not group_killed:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            process.wait()
+    deadline = time.monotonic() + timeout
+    result, reason = _fast.supervise_line(Path(__file__).resolve(), worker, blob, deadline)
+    if not isinstance(result, dict) or 'decision' not in result:
+        return blocked(reason)
+    return result
 
 
 def required_text(value, description):
@@ -253,154 +225,9 @@ def dispatch(request):
 
 
 
-IRRELEVANT = {'SessionStart', 'SessionEnd', 'SubagentStart', 'SubagentStop',
-              'SubagentEnd', 'Interrupt', 'StopFailure', 'StopCancelled',
-              'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Notification'}
-GROK_EVENTS = {'stop': 'Stop', 'user_prompt_submit': 'UserPromptSubmit',
-               **{''.join(('_' + c.lower()) if c.isupper() else c for c in name).lstrip('_'): name
-                  for name in IRRELEVANT}}
-ANTIGRAVITY_IRRELEVANT = {'SessionStart', 'PreToolUse', 'PostToolUse', 'PostInvocation',
-                          'SubagentStart', 'SubagentStop', 'SubagentEnd'}
-ANTIGRAVITY_STOP_IRRELEVANT = {'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS',
-                               'MAX_TOKEN_BUDGET_EXCEEDED', 'ERROR', 'USER_CANCELED',
-                               'TERMINAL_STEP_TYPE', 'TERMINAL_CUSTOM_HOOK', 'INJECTED_RESPONSE'}
-ANTIGRAVITY_KEYS = ('conversationId', 'continuationActive', 'terminationReason',
-                    'fullyIdle', 'invocationNum', 'executionNum')
-GROK_KEYS = ('sessionId', 'promptId', 'stopHookActive')
-SNAKE_KEYS = ('hook_event_name', 'session_id', 'prompt_id', 'turn_id', 'stop_hook_active')
-
-
-def _check_child_metadata(event):
-    for key in ('agent_id', 'agent_type', 'subagentType', 'subagent_type',
-                'parent_session_id', 'parentSessionId', 'parent_thread_id'):
-        value = event.get(key)
-        lean.require(value is None or isinstance(value, str), 'Ambiguous child metadata: ' + key)
-        if value:
-            return True
-    for key in ('is_subagent', 'isSubagent', 'forked', 'is_fork', 'isFork'):
-        value = event.get(key)
-        lean.require(value is None or type(value) is bool, 'Ambiguous child/fork metadata: ' + key)
-        if value:
-            return True
-    return False
-
-
-def normalize(event, client):
-    """Reject irrelevant/child events before touching any selected binding."""
-    lean.require(isinstance(event, dict), 'Native input must be an object')
-    if client == 'antigravity':
-        lean.require(not any(key in event for key in SNAKE_KEYS + GROK_KEYS),
-                     'Wrong client adapter: Antigravity envelopes use conversationId and hookEventName')
-        name = required_text(event.get('hookEventName'), 'Antigravity event kind')
-        if name in ANTIGRAVITY_IRRELEVANT:
-            return None
-        lean.require(name in ('Stop', 'PreInvocation'), 'Unsupported Antigravity event kind')
-        if _check_child_metadata(event):
-            return None
-        if name == 'PreInvocation':
-            invocation = event.get('invocationNum', 0)
-            lean.require(type(invocation) is int and invocation >= 0, 'Invalid Antigravity invocationNum')
-            if invocation > 0:
-                return None
-        else:
-            reason = event.get('terminationReason')
-            if reason in ANTIGRAVITY_STOP_IRRELEVANT:
-                return None
-            lean.require(reason == 'NO_TOOL_CALL',
-                         'Antigravity Stop requires terminationReason=NO_TOOL_CALL; unknown end state is not completion')
-        session = required_text(event.get('conversationId'), 'Native session identity')
-        repo = required_text(event.get('cwd'), 'Native checkout')
-        lean.require(Path(repo).is_absolute(), 'Native checkout must be absolute')
-        turn = event.get('turnId')
-        lean.require(turn is None or isinstance(turn, str), 'Native turn identity must be text')
-        turn = turn if turn and turn.strip() else None
-        marker = event.get('continuationActive', False)
-        lean.require(type(marker) is bool, 'Invalid native stop continuation marker')
-        return name, {'client': client, 'session_id': session, 'role': 'lead',
-                      'repo': repo, 'native_cwd': repo, 'turn_id': turn}, marker
-    if client == 'grok':
-        lean.require(not any(key in event for key in ANTIGRAVITY_KEYS),
-                     'Wrong client adapter: Antigravity envelopes require --client antigravity and isolated registration')
-        camel = event.get('hookEventName')
-        snake = event.get('hook_event_name')
-        name = GROK_EVENTS.get(camel) if camel is not None else snake
-        lean.require(name is not None and (snake is None or snake == name),
-                     'Unknown or contradictory Grok event names')
-    else:
-        lean.require(not any(key in event for key in ('sessionId', 'promptId', 'hookEventName') + ANTIGRAVITY_KEYS),
-                     'Wrong client adapter: camelCase envelopes require their matching --client and isolated registration')
-        name = required_text(event.get('hook_event_name'), 'Native event kind')
-    if name in IRRELEVANT:
-        return None
-    lean.require(name in ('Stop', 'UserPromptSubmit'), 'Unsupported native event kind')
-    if _check_child_metadata(event):
-        return None
-    if client == 'grok' and name == 'Stop':
-        reason = event.get('reason')
-        if reason in ('channel_closed', 'shutdown', 'user_interrupt', 'permission_rejected',
-                      'permission_cancelled', 'max_turns', 'no_progress', 'api_error'):
-            return None
-        lean.require(reason == 'end_turn', 'Grok Stop requires reason=end_turn; unknown end state is not completion')
-    session_key, turn_key = ('sessionId', 'promptId') if client == 'grok' else (
-        'session_id', 'prompt_id' if client == 'claude' else 'turn_id')
-    session = required_text(event.get(session_key), 'Native session identity')
-    repo = required_text(event.get('cwd'), 'Native checkout')
-    lean.require(Path(repo).is_absolute(), 'Native checkout must be absolute')
-    turn = event.get(turn_key)
-    lean.require(turn is None or isinstance(turn, str), 'Native turn identity must be text')
-    turn = turn if turn and turn.strip() else None
-    marker = event.get('stopHookActive' if client == 'grok' else 'stop_hook_active', False)
-    lean.require(type(marker) is bool, 'Invalid native stop continuation marker')
-    return name, {'client': client, 'session_id': session, 'role': 'lead',
-                  'repo': repo, 'native_cwd': repo, 'turn_id': turn}, marker
-
-
 def handoff_command(binding):
     return shlex.join([sys.executable, '-B', str(Path(__file__).resolve()), 'handoff',
                        '--binding', str(binding), '--reason', 'input', '--next', 'Describe the next authorized action'])
-
-
-def normalize_request(request):
-    # Keep parsing/normalization inside a supervised worker. Returning the event
-    # kind first lets the parent preserve user input even if evaluation stalls.
-    event = json.loads(request['payload'])
-    raw_event_name = None
-    if isinstance(event, dict):
-        raw_event_name = event.get('hookEventName') if request['client'] == 'antigravity' else event.get('hook_event_name')
-    # Clients can share or scan hook files (for example Grok scanning Claude
-    # hooks). Directory-mode registrations are scoped to their own native
-    # identities, so a valid foreign envelope is irrelevant. Explicit --binding
-    # retains strict wrong-client rejection.
-    if request.get('directory_mode') and isinstance(event, dict):
-        ag_event = (any(key in event for key in ANTIGRAVITY_KEYS) or
-                    (isinstance(event.get('hookEventName'), str) and event['hookEventName'][:1].isupper()
-                     and 'sessionId' not in event and 'hook_event_name' not in event))
-        grok_event = not ag_event and any(key in event for key in ('sessionId', 'promptId', 'hookEventName'))
-        snake_event = not ag_event and not grok_event and ('session_id' in event or 'hook_event_name' in event)
-        if request['client'] != 'antigravity' and ag_event:
-            normalize(event, 'antigravity')
-            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
-        if request['client'] != 'grok' and grok_event:
-            normalize(event, 'grok')
-            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
-        if request['client'] in ('grok', 'antigravity') and snake_event:
-            normalize(event, 'codex' if 'turn_id' in event else 'claude')
-            return {'decision': 'normalized', 'normalized': None, 'event': {}, 'event_name': raw_event_name}
-    normalized = normalize(event, request['client'])
-    return {'decision': 'normalized', 'normalized': normalized, 'event_name': raw_event_name,
-            'event': {key: event[key] for key in ('backgroundTasks', 'sessionCrons', 'fullyIdle') if key in event}}
-
-
-def prompt_unavailable(client, reason):
-    # Grok discards allowed prompt context. Never veto human recovery input.
-    if client == 'grok':
-        return {}
-    message = ('Barline prompt context unavailable: ' + str(reason)[:2000] +
-               '. Completion remains guarded. Recover the selected binding or retry the native prompt; '
-               'do not use a previous turn handoff or infer native IDs from text.')
-    if client == 'antigravity':
-        return {'injectSteps': [{'systemMessage': {'systemMessage': message}}]}
-    return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': message}}
 
 
 def native_dispatch(request):
@@ -492,41 +319,53 @@ def native_dispatch(request):
 
 
 
+def _extract_unenroll_repos(context, request):
+    repos = None
+    if isinstance(context, dict) and isinstance(context.get('client'), str) and isinstance(context.get('session_id'), str):
+        lean.require(context['client'] == request['client'] and
+                     context['session_id'] == request['session_id'], 'Enrollment identity differs')
+        candidate = context.get('repos') if 'repos' in context else (
+            [context['repo']] if isinstance(context.get('repo'), str) else None)
+        if (isinstance(candidate, list) and candidate and
+                all(isinstance(repo, str) and repo.strip() and Path(repo).is_absolute() for repo in candidate)):
+            repos = candidate
+    if repos is None:
+        lean.require(request.get('directory_mode') and request.get('repo'),
+                     'Corrupt context recovery needs --bindings-dir and --repo for the exact target checkout')
+        repos = [str(absolute(request['repo'], 'Target checkout'))]
+    return {'repos': [str(absolute(repo, 'Target checkout')) for repo in repos]}
+
+
 def command_dispatch(request):
     if request['operation'] == 'unenroll':
         raw_binding = Path(required_text(request.get('binding'), 'Binding path'))
         lean.require(raw_binding.is_absolute(), 'Binding path must be absolute')
         is_link = raw_binding.is_symlink()
         dangling = is_link and not raw_binding.exists()
+        lean.require(is_link or raw_binding.exists(), 'Binding does not exist')
         path = raw_binding.parent.resolve() / raw_binding.name
-        if dangling:
-            lean.require(request.get('directory_mode') and request.get('repo'),
-                         'Corrupt context recovery needs --bindings-dir and --repo for the exact target checkout')
-            observation = {'repos': [str(absolute(request['repo'], 'Target checkout'))]}
-            outside(path, observation)
-            outside(Path(str(path) + '.lock').resolve(), observation)
         lock_target = path if dangling else path.resolve()
-        with context_lock(lock_target, create=dangling):
+        # Validate outside-checkout boundaries BEFORE opening/recreating the lock so a
+        # missing .lock can be recovered safely without ever writing inside a target checkout.
+        pre_context = None
+        if not dangling:
+            try:
+                pre_context = json.loads(path.read_bytes())
+            except (ValueError, UnicodeError):
+                pre_context = None
+        pre_obs = _extract_unenroll_repos(pre_context, request)
+        outside(path, pre_obs)
+        if not dangling:
+            outside(path.resolve(), pre_obs)
+        outside(Path(str(lock_target) + '.lock').resolve(), pre_obs)
+        with context_lock(lock_target, create=True):
             context = None
             if not dangling:
                 try:
                     context = json.loads(path.read_bytes())
                 except (ValueError, UnicodeError):
                     context = None
-            repos = None
-            if isinstance(context, dict) and isinstance(context.get('client'), str) and isinstance(context.get('session_id'), str):
-                lean.require(context['client'] == request['client'] and
-                             context['session_id'] == request['session_id'], 'Enrollment identity differs')
-                candidate = context.get('repos') if 'repos' in context else (
-                    [context['repo']] if isinstance(context.get('repo'), str) else None)
-                if (isinstance(candidate, list) and candidate and
-                        all(isinstance(repo, str) and repo.strip() and Path(repo).is_absolute() for repo in candidate)):
-                    repos = candidate
-            if repos is None:
-                lean.require(request.get('directory_mode') and request.get('repo'),
-                             'Corrupt context recovery needs --bindings-dir and --repo for the exact target checkout')
-                repos = [str(absolute(request['repo'], 'Target checkout'))]
-            observation = {'repos': [str(absolute(repo, 'Target checkout')) for repo in repos]}
+            observation = _extract_unenroll_repos(context, request)
             outside(path, observation)
             if not dangling:
                 outside(path.resolve(), observation)
@@ -569,21 +408,57 @@ def read_bounded(timeout):
         lean.require(size <= MAX_REQUEST, 'Completion request too large')
 
 
+def list_bindings(directory=None):
+    root = absolute(directory or str(defaults('codex')[1]), 'Bindings directory')
+    if not root.exists():
+        return {'bindings_dir': str(root), 'exists': False, 'sessions': []}
+    lean.require(root.is_dir(), 'Bindings directory is not a directory')
+    sessions = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.name.endswith('.json') or '.retired-' in entry.name:
+            continue
+        item = {'binding': str(entry)}
+        if entry.is_symlink() and not entry.exists():
+            item['status'] = 'dangling'
+        else:
+            try:
+                data = json.loads(entry.read_bytes())
+                if isinstance(data, dict) and data.get('version') == 1:
+                    item.update(
+                        status='ok',
+                        client=data.get('client'),
+                        session_id=data.get('session_id'),
+                        task=data.get('task'),
+                        repo=data.get('repo'),
+                        state=data.get('state'),
+                        native_cwd=data.get('native_cwd'),
+                    )
+                else:
+                    item['status'] = 'corrupt'
+            except (OSError, ValueError, UnicodeError):
+                item['status'] = 'corrupt'
+        sessions.append(item)
+    return {'bindings_dir': str(root), 'exists': True, 'sessions': sessions}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    native = bool(argv and argv[0] == 'native')
-    native_client = None
-    if native:
-        for index, token in enumerate(argv):
-            if token == '--client' and index + 1 < len(argv):
-                native_client = argv[index + 1]
-                break
-            if token.startswith('--client='):
-                native_client = token.split('=', 1)[1]
-                break
+    if argv and argv[0] == 'native':
+        return _fast.run_native_h2w(argv, Path(__file__).resolve())
+    if argv and argv[0] == '_native_fast':
+        try:
+            raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
+            lean.require(len(raw) <= MAX_REQUEST, 'Completion request too large')
+            out = native_dispatch(json.loads(raw.decode('utf-8')))
+            sys.stdout.write(json.dumps({'output': out}) + '\n')
+        except Exception as exc:
+            sys.stdout.write(json.dumps({'reason': 'Observation unavailable: ' + str(exc)}) + '\n')
+        sys.stdout.flush()
+        return 0
     try:
         parser = SafeParser(description=__doc__)
-        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor'))
+        parser.add_argument('--version', action='version', version=f'barline-hook {_VERSION}')
+        parser.add_argument('operation', choices=('shared', '_evaluate', '_normalize', '_native', '_native_fast', '_command', 'native', 'enroll', 'unenroll', 'handoff', 'install', 'uninstall', 'doctor', 'list'))
         parser.add_argument('--timeout', type=float, default=5, help='Evaluator deadline, below native hook timeout')
         parser.add_argument('--client', choices=CLIENTS)
         parser.add_argument('--binding')
@@ -598,33 +473,14 @@ def main(argv=None):
         parser.add_argument('--reason', choices=('progress', 'input', 'external-blocker'))
         parser.add_argument('--next')
         args = parser.parse_args(argv)
-        native_client = args.client
         lean.require(math.isfinite(args.timeout) and 0 < args.timeout <= 60, 'Evaluator timeout must be between 0 and 60 seconds')
         lean.require(not (args.binding and args.bindings_dir), 'Choose --binding or --bindings-dir, not both')
-        if args.operation in ('install', 'uninstall', 'doctor'):
+        if args.operation == 'list':
+            result = list_bindings(args.bindings_dir)
+        elif args.operation in ('install', 'uninstall', 'doctor'):
             result = configure(args.client, args.config, args.bindings_dir,
                                remove=args.operation == 'uninstall', apply=args.apply and args.operation != 'doctor')
             result['operation'] = args.operation
-        elif args.operation == 'native':
-            lean.require(args.client in CLIENTS, 'Explicit --client required')
-            # Native examples use timeout=10, leaving five seconds of headroom.
-            lean.require(args.timeout <= 5, 'Native evaluator deadline must be at most 5 seconds; configure native timeout 10 or greater')
-            raw, remaining = read_bounded(args.timeout)
-            deadline = time.monotonic() + remaining
-            parsed = supervise({'payload': raw, 'client': args.client, 'directory_mode': bool(args.bindings_dir)}, remaining, '_normalize')
-            if parsed.get('decision') != 'normalized':
-                result = native_blocked(args.client, parsed.get('reason', 'Invalid native input'))
-            else:
-                normalized = parsed['normalized']
-                result = supervise(dict(parsed, client=args.client, binding=args.binding, bindings_dir=args.bindings_dir),
-                                   max(.001, deadline - time.monotonic()), '_native')
-                output = result.get('output') if result.get('decision') == 'native' else None
-                if isinstance(output, dict):
-                    result = output
-                elif normalized is not None and normalized[0] in ('UserPromptSubmit', 'PreInvocation'):
-                    result = prompt_unavailable(args.client, result.get('reason', 'Invalid native response'))
-                else:
-                    result = native_blocked(args.client, result.get('reason', 'Invalid native response'))
         elif args.operation in ('enroll', 'unenroll', 'handoff'):
             if args.bindings_dir:
                 lean.require(args.operation in ('enroll', 'unenroll'), 'Use the exact --binding from enrollment for handoffs')
@@ -653,11 +509,9 @@ def main(argv=None):
                 result = dispatch(json.loads(raw))
     except Exception as exc:
         reason = 'Observation unavailable: ' + str(exc)
-        result = native_blocked(native_client, reason) if native else blocked(reason)
-    print(json.dumps(result))
-    # Native protocol failures must be explicit blocks with exit 0. Barline's
-    # ordinary CLI exit 1 would fail open in several clients.
-    return 0 if native or result.get('decision') != 'block' or (argv and argv[0].startswith('_')) or (argv and argv[0] == 'shared') else 2
+        result = blocked(reason)
+    print(json.dumps(result), flush=True)
+    return 0 if result.get('decision') != 'block' or (argv and argv[0].startswith('_')) or (argv and argv[0] == 'shared') else 2
 
 
 if __name__ == '__main__':

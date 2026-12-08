@@ -12,7 +12,9 @@ import tarfile
 # Support the absolute script path embedded in checkpoint recovery guidance.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from barline.core import Denied, file_sha256, git, hash_stream, require, save, snapshot
+from barline.core import (
+    Denied, file_sha256, git, hash_stream, matches_saved_fingerprint, require, save,
+)
 
 
 def members(tar):
@@ -149,7 +151,12 @@ def restore(archive, destination, task_id):
                 patch_path = destination / "index.patch"
                 patch_path.write_bytes(patch)
                 git(repo, "apply", "--cached", "--binary", str(patch_path))
-            require(snapshot(repo)["fingerprint"] == saved["fingerprint"],
+            ita = saved.get("ita", [])
+            require(isinstance(ita, list) and all(isinstance(name, str) and name in saved["files"] for name in ita),
+                    "Invalid intent-to-add snapshot record")
+            if ita:
+                git(repo, "--literal-pathspecs", "add", "-N", "--", *ita)
+            require(matches_saved_fingerprint(repo, saved["fingerprint"], readonly=True),
                     "Restored fingerprint differs; archive may lack files or this platform cannot restore identity")
             recovered = copy.deepcopy(session)
             unavailable = []
@@ -183,7 +190,9 @@ def restore(archive, destination, task_id):
 
 
 def main():
+    from barline import __version__
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"barline-recover {__version__}")
     parser.add_argument("archive", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--task", required=True)

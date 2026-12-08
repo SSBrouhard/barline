@@ -39,7 +39,7 @@ Official references: [create a project through Trusted Publishing](https://docs.
 
 Public upload requires owner authorization. The workflow does not run on push or release events; it needs a manual run at a version tag with a matching version confirmation.
 
-1. Bump `version` in `pyproject.toml` in a pull request; the workflow refuses a tag that does not match it.
+1. Bump `version` in `pyproject.toml` (and `_FALLBACK_VERSION` in `barline/__init__.py`) in a pull request; the workflow refuses a tag that does not match `pyproject.toml`.
 2. Land that commit on `main` with CI green, and verify the publisher and `pypi` environment above.
 3. Tag the release commit `vX.Y.Z` and push the tag.
 4. Run **Publish to PyPI** at that tag and enter `X.Y.Z` as the confirmation. The workflow reruns the suite, builds distributions and checks metadata before the isolated publishing job requests an OIDC token. Approve the `pypi` deployment when asked.

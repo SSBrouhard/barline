@@ -13,9 +13,9 @@ Coding agents can report success after checking the wrong files, reusing an old 
 
 ## How it works
 
-1. **Freeze a contract.** The lead writes down the goal, what must and must never happen, and the checks that prove it.
-2. **Run checks on the exact tree.** Each result is bound to HEAD, branch, index and every nonignored file. Any edit makes it stale.
-3. **Gate.** `gate` passes only when every check passed on the current tree and the lead assessed the goal as met. Otherwise it lists holds, each with the next step to take.
+1. **Freeze a contract.** Write a JSON contract with the goal, what must and must never happen, and the checks that prove it (or use inline `--goal` and `--check` flags for a quick local fix).
+2. **Run checks on the exact tree.** Each result is bound to a hardened `v2:` Git fingerprint covering HEAD, branch, full index (staged changes and intent-to-add), tracked files, file modes, symlink targets and nonignored untracked files. Any edit makes it stale.
+3. **Gate.** Once every contract check passes on the current tree, record `assess --outcome met`. `gate` passes (exit `0`) if and only if no holds remain; otherwise it exits `1` and lists every hold with its next step.
 
 One lead owns the task and its ledger; specialist agents can help. Optional completion hooks let Antigravity, Claude Code, Codex CLI and Grok CLI consult the same gate before finishing.
 
@@ -25,10 +25,25 @@ One lead owns the task and its ledger; specialist agents can help. Optional comp
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install barline
+barline --version
 barline --help
 ```
 
-Python 3.10+, Git and macOS or Linux (WSL on Windows). No third-party runtime dependencies or services. To install from source, clone the repository and run `python3 -m pip install .`, or run `python3 lean.py` directly without installing.
+This installs `barline`, `barline-hook` and `barline-recover`. Python 3.10+, Git and macOS or Linux (WSL on Windows). No third-party runtime dependencies or services. To install from source, clone the repository and run `python3 -m pip install .`, or run `python3 lean.py` directly without installing.
+
+## Quick start
+
+For a fast local fix (`rigor=quick`, `mode=local`), skip writing a contract JSON file - `start --goal ... --check ...` auto-initializes the ledger if it does not yet exist. Set `BARLINE_STATE` to avoid repeating `--state` (which also works before or after any subcommand):
+
+```sh
+export BARLINE_STATE=/tmp/barline-session.json
+barline start --task fix --repo . --goal 'Fix parser edge case' --check test='python3 -B -m unittest'
+barline run --task fix --check test
+barline assess --task fix --outcome met --evidence 'Verified failing edge case passes'
+barline gate --task fix
+```
+
+Use `barline tasks` to inspect tasks in a ledger without modifying it, or pipe a full contract JSON via `barline start --contract -` (after `barline init`) for `standard`, `reviewed` or `pr` tasks.
 
 ## Try it yourself
 
@@ -78,22 +93,23 @@ barline --state "$demo/session.json" gate --task demo
 
 </details>
 
-A newer failed check also stops an older pass from reviving if the file returns to its old contents. A check that changes its own source is INCONCLUSIVE.
+A newer failed check also stops an older pass from reviving if the file returns to its old contents. A check that changes its own source is INCONCLUSIVE and records its post-check fingerprint so `gate` surfaces `check-inconclusive` directly on the mutated tree.
 
 ## Beyond the basics
 
-- **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` says what to do.
-- **Rigor.** Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
-- **Role guidance.** `barline --state LEDGER brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.
-- **Spin detection.** `run` refuses a third attempt at a check that already failed twice on the same tree; change the tree or diagnose first.
-- **Repeat proof.** A check can set `repeat` to pass several runs in a row.
+- **Holds and next steps.** A gate that does not pass lists `holds`, one per blocker, and each hold's `next` and `steps` say what to do. `gate` passes if and only if `holds` is empty.
+- **Rigor and deliverables.** Set a contract's `rigor` (`quick`, `standard`, `reviewed`) and `deliverable` (`change`, `operation`); `reviewed` and `operation` add required review and readback receipts.
+- **Read-only queries and concurrency.** `status`, `gate`, `tasks`, `brief` and `observe` never mutate the ledger or take `.git/index.lock`. Split-lock ledger persistence lets concurrent tasks share one ledger without blocking across check runs, while a per-checkout run fence prevents overlapping runs on the same checkout and terminates owned check process groups on timeout, `SIGINT`, `SIGTERM` or `SIGHUP`.
+- **Role guidance.** `barline brief --task TASK --role lead|child|reviewer` prints the guidance that fits that role and task, for you to pass to agents.
+- **Spin detection and repeat proof.** `run` refuses a third attempt at a check that already failed twice on the same tree (change the tree or checkpoint and `diagnose` first), and a check can set `repeat` to require consecutive passes with no retries.
+- **Checkpoints and recovery.** `checkpoint` archives Git history, working files, staged state, ledger and logs; `barline-recover` restores a trusted archive into a new directory and verifies its fingerprint.
 
 For real work, give your agent [AGENT.md](https://github.com/SSBrouhard/barline/blob/main/AGENT.md), your request and the target repository's instructions. Start from [contract.example.json](https://github.com/SSBrouhard/barline/blob/main/contract.example.json) and replace the outcome and checks with meaningful acceptance for that task. Allowed commands can have side effects, so inspect them before running.
 
 ## Documentation
 
 - [Command reference](https://github.com/SSBrouhard/barline/blob/main/docs/reference.md): checks, holds, linked tasks, checkpoints and recovery
-- [Completion hooks](https://github.com/SSBrouhard/barline/blob/main/docs/completion-hooks.md): `barline-hook install`, `doctor`, `uninstall`, `enroll`, `unenroll`, and tested client limits. Installing the package never activates hooks.
+- [Completion hooks](https://github.com/SSBrouhard/barline/blob/main/docs/completion-hooks.md): `barline-hook install`, `doctor`, `uninstall`, `enroll`, `unenroll`, `list`, and tested client limits. Installing the package never activates hooks.
 - [T3 guide](https://github.com/SSBrouhard/barline/blob/main/examples/t3/README.md) and [npm contract example](https://github.com/SSBrouhard/barline/blob/main/examples/contracts/npm.json)
 - [Building and publishing](https://github.com/SSBrouhard/barline/blob/main/docs/releasing.md)
 
@@ -102,7 +118,7 @@ From a source checkout, run the suite with `python3 -B -m unittest discover -s t
 ## Limits
 
 - **A workflow guard, not a security boundary.** It is built for cooperative agents. The owner can edit the ledger, and acceptance judgments, CI and review receipts and operation readbacks are lead-recorded declarations.
-- **Only the checkout is fingerprinted.** That means HEAD, branch, index, tracked files and nonignored untracked files. Ignored files, dependencies and external services need their own checks.
+- **Only the checkout is fingerprinted.** That means HEAD, branch, index, tracked files, file modes, symlink targets and nonignored untracked files (Git clean/smudge filters such as Git LFS may still run during `git status`). Ignored files, dependencies and external services need their own checks.
 - **Hooks can fail open.** Native trust settings, missing executables, timeouts, crashes and continuation caps can still let a client stop without a Barline PASS. Pauses and handoffs are not acceptance. Native support is limited to the versions and launch modes in the hook guide.
 - **Checkpoints cover one checkout.** A checkpoint captures the selected checkout and the session's available logs, not other child worktrees, and it does not prove persistent storage.
 - **Experimental.** Formerly Lean Harness. Usage beyond the original author's workflow remains limited.

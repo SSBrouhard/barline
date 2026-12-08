@@ -126,6 +126,26 @@ class RegistrationTests(unittest.TestCase):
         self.assertTrue(any('--client claude' in command for command in commands), commands)
         self.assertTrue(any('--client codex' in command for command in commands), commands)
 
+    def test_install_replaces_legacy_dir_mode_and_uninstall_restores_clean_utf8_config(self):
+        # Legacy directory-mode registrations (barline-hook or hooks/stop.py) must be replaced, not duplicated.
+        for cmd in (
+            f'/opt/venv/bin/barline-hook native --client claude --bindings-dir {self.bindings} --timeout 5',
+            f'/usr/bin/python3 -B /src/barline/hooks/stop.py native --client claude --bindings-dir {self.bindings} --timeout 5',
+        ):
+            with self.subTest(cmd=cmd):
+                self.config.write_text(json.dumps({
+                    'label': 'caf\u00e9',
+                    'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': cmd, 'timeout': 10}]}]},
+                }, ensure_ascii=False), encoding='utf-8')
+                self.setup(apply=True)
+                raw = self.config.read_text(encoding='utf-8')
+                self.assertIn('caf\u00e9', raw)
+                data = json.loads(raw)
+                self.assertEqual(len(data['hooks']['Stop']), 1)
+                self.setup(remove=True, apply=True)
+                # Removing the only hook drops the emptied "hooks" key cleanly.
+                self.assertEqual(json.loads(self.config.read_text(encoding='utf-8')), {'label': 'caf\u00e9'})
+
 
 class AntigravityRegistrationTests(unittest.TestCase):
     def setUp(self):
@@ -202,6 +222,16 @@ class AntigravityRegistrationTests(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), before)
             self.setup(remove=True, apply=True)
             self.assertEqual(self.config.read_bytes(), before)
+
+    def test_antigravity_preserves_dollar_schema_metadata(self):
+        existing = {'$schema': 'https://antigravity.google/hooks.schema.json'}
+        self.config.write_text(json.dumps(existing))
+        self.setup(apply=True)
+        data = json.loads(self.config.read_text())
+        self.assertEqual(data['$schema'], existing['$schema'])
+        self.assertIn('barline', data)
+        self.setup(remove=True, apply=True)
+        self.assertEqual(json.loads(self.config.read_text()), existing)
 
 
 class SessionSelectionTests(CompletionFixture):
@@ -395,6 +425,40 @@ class SessionSelectionTests(CompletionFixture):
         (self.repo / 'source').write_text('target changed after checks')
         self.assertEqual(self.native(event)['decision'], 'block')
         self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_unenroll_recovers_when_binding_lock_is_missing(self):
+        _, result = self.command('enroll')
+        path = Path(result['binding'])
+        lock = Path(str(path) + '.lock')
+        lock.unlink()
+        # Hook stays fail-closed while lock is absent, but unenroll safely recovers.
+        self.assertEqual(self.native(self.event())['decision'], 'block')
+        code, un = self.command('unenroll')
+        self.assertEqual(code, 0, un)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.native(self.event()), {})
+
+    def test_list_bindings_and_version(self):
+        ver = subprocess.run([sys.executable, '-B', str(HOOK), '--version'], capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+        self.assertIn('barline-hook', ver.stdout)
+        self.assertEqual(self.command('enroll', client='codex', session='s-one')[0], 0)
+        self.assertEqual(self.command('enroll', client='claude', session='s-two')[0], 0)
+        # Retired bindings and .lock files are excluded; corrupt/dangling bindings are flagged.
+        self.assertEqual(self.command('unenroll', client='claude', session='s-two')[0], 0)
+        (self.directory / 'corrupt.json').write_text('{')
+        (self.directory / 'dangling.json').symlink_to(self.root / 'missing-target')
+        p = subprocess.run([sys.executable, '-B', str(HOOK), 'list', '--bindings-dir', str(self.directory)],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        statuses = {Path(item['binding']).name: item['status'] for item in data['sessions']}
+        self.assertEqual(statuses['corrupt.json'], 'corrupt')
+        self.assertEqual(statuses['dangling.json'], 'dangling')
+        ok_items = [item for item in data['sessions'] if item['status'] == 'ok']
+        self.assertEqual(len(ok_items), 1)
+        self.assertEqual(ok_items[0]['session_id'], 's-one')
+        self.assertEqual(ok_items[0]['client'], 'codex')
 
 
 if __name__ == '__main__':

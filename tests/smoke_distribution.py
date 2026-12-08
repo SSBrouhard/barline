@@ -115,7 +115,7 @@ def smoke(python):
         json_run([commands['barline-hook'], 'unenroll', '--client', 'codex',
                   '--session-id', 'selected-session', '--bindings-dir', bindings])
         json_run([commands['barline-hook'], 'uninstall', *setup_args, '--apply'])
-        require(json.loads(config.read_text()) == {'hooks': {}}, 'Uninstall retained hook registration')
+        require(json.loads(config.read_text()) == {}, 'Uninstall retained hook registration')
         ag_config = root / 'antigravity-hooks.json'
         ag_args = ['--client', 'antigravity', '--config', ag_config, '--bindings-dir', bindings]
         json_run([commands['barline-hook'], 'install', *ag_args, '--apply'])
