@@ -2,7 +2,7 @@
 from pathlib import Path as _Path
 import re as _re
 
-_FALLBACK_VERSION = "0.4.0"
+_FALLBACK_VERSION = "0.5.0"
 
 
 def __getattr__(name):
