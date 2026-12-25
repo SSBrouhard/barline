@@ -160,16 +160,40 @@ class RunEvidenceTests(unittest.TestCase):
                 self.assertIn("a.txt", holds[0]["message"])
                 self.assertNotIn("b.txt", holds[0]["message"])
 
-    def test_sparse_checkout_is_a_clean_tree(self):
-        self.commit(a__txt="x\n", b__txt="y\n")
+    def commit_two_directories(self):
+        for name in ("a", "b"):
+            (self.repo / name).mkdir()
+            (self.repo / name / "f.txt").write_text(name + "\n")
+        self.commit()
         self.add_remote()
         self.git("push", "-qu", "origin", "main")
-        self.git("update-index", "--skip-worktree", "b.txt")
-        (self.repo / "b.txt").unlink()
-        self.start_pr("true")
+
+    def pr_codes(self, code):
         self.pass_checks()
         self.receipts()
-        self.assertEqual(self.codes(code=0), [])
+        return self.codes(code=code)
+
+    def test_real_sparse_checkout_is_a_clean_tree(self):
+        self.commit_two_directories()
+        self.git("sparse-checkout", "set", "a")
+        self.assertFalse((self.repo / "b").exists())
+        self.start_pr("true")
+        self.assertEqual(self.pr_codes(code=0), [])
+        # Inside a sparse checkout, a file its rules keep is still expected on disk.
+        self.git("update-index", "--skip-worktree", "a/f.txt")
+        (self.repo / "a" / "f.txt").unlink()
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.pr_codes(code=1), ["dirty-for-ci"])
+
+    def test_clean_tree_rule_covers_absent_flagged_files(self):
+        self.commit_two_directories()
+        self.git("update-index", "--skip-worktree", "b/f.txt")
+        (self.repo / "b" / "f.txt").unlink()
+        self.start_pr("true")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.pr_codes(code=1), ["dirty-for-ci"])
+        holds = self.call("gate", "--task", "t", code=1)["holds"]
+        self.assertIn("b/f.txt", holds[0]["message"])
 
     def test_push_rule_needs_a_remote_upstream(self):
         self.commit(a__txt="x\n")

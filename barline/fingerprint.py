@@ -36,7 +36,8 @@ GIT_SAFE_CFG = (
 GIT_DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
 
 
-def git(repo: StrPath, *args: str, readonly: bool = False, ok: tuple[int, ...] = (0,)) -> bytes:
+def git(repo: StrPath, *args: str, readonly: bool = False, ok: tuple[int, ...] = (0,),
+        stdin: bytes | None = None) -> bytes:
     # Strip repo-location, config-injection and external-diff env overrides;
     # observation must also skip Git's optional index refresh and locks.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_ENV_ALLOW}
@@ -44,7 +45,7 @@ def git(repo: StrPath, *args: str, readonly: bool = False, ok: tuple[int, ...] =
     env["LC_ALL"] = "C"
     if readonly:
         env["GIT_OPTIONAL_LOCKS"] = "0"
-    p = subprocess.run(["git", "-C", str(repo), *GIT_SAFE_CFG, *args], capture_output=True, env=env)
+    p = subprocess.run(["git", "-C", str(repo), *GIT_SAFE_CFG, *args], capture_output=True, env=env, input=stdin)
     require(p.returncode in ok, p.stderr.decode(errors="replace").strip() or "Git failed")
     return p.stdout
 
@@ -96,13 +97,24 @@ def respelled(repo: StrPath, names: Iterable[bytes]) -> dict[bytes, bytes]:
     return found
 
 
+def _outside_sparse_checkout(read_git: Callable[..., bytes], absent: list[bytes]) -> set[bytes]:
+    """The absent files that the rules of a sparse checkout leave out on purpose."""
+    if not absent or read_git("config", "--type=bool", "--get", "core.sparseCheckout", ok=(0, 1)).strip() != b"true":
+        return set()
+    try:
+        kept = read_git("sparse-checkout", "check-rules", "-z", stdin=b"\0".join(absent) + b"\0")
+    except Denied:
+        return set()  # Git before 2.41 cannot say, so report every absent file.
+    return set(absent) - set(kept.split(b"\0"))
+
+
 def _hidden_edits(repo: Path, read_git: Callable[..., bytes], stage: bytes) -> list[str]:
     """Edited files that `git status` skips because of an assume-unchanged or skip-worktree flag."""
     tagged = [line for line in read_git("ls-files", "-z", "-v").split(b"\0") if line]
     flagged = {line[2:]: line[:1] for line in tagged if line[:1] == b"S" or line[:1].islower()}
     if not flagged:
         return []
-    edited, regular = [], {}
+    edited, absent, regular = [], [], {}
     for line in stage.split(b"\0"):
         info, _, raw = line.partition(b"\t")
         if raw not in flagged:
@@ -111,9 +123,7 @@ def _hidden_edits(repo: Path, read_git: Callable[..., bytes], stage: bytes) -> l
         try:
             st = os.lstat(repo / os.fsdecode(raw))
         except (FileNotFoundError, NotADirectoryError):
-            # A sparse checkout leaves skip-worktree files out on purpose.
-            if flagged[raw] == b"h":
-                edited.append(raw)
+            absent.append(raw)
             continue
         if stat.S_ISLNK(st.st_mode) != (mode == b"120000") or (
                 stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o100) != (mode == b"100755")):
@@ -125,6 +135,8 @@ def _hidden_edits(repo: Path, read_git: Callable[..., bytes], stage: bytes) -> l
                 edited.append(raw)
         else:
             regular[raw] = blob
+    skipped = [raw for raw in absent if flagged[raw] in (b"S", b"s")]
+    edited += set(absent) - _outside_sparse_checkout(read_git, skipped)
     paths = list(regular)
     for start in range(0, len(paths), 500):
         # Git hashes them so its line-ending and clean filters apply, as they do for status.
@@ -190,8 +202,8 @@ def matches_saved_fingerprint(repo: StrPath, saved_fp: object, now: Snapshot | N
 
 def snapshot(repo: StrPath, readonly: bool = False) -> Snapshot:
     repo = Path(repo).resolve()
-    def read_git(*args: str, ok: tuple[int, ...] = (0,)) -> bytes:
-        return git(repo, *args, readonly=readonly, ok=ok)
+    def read_git(*args: str, ok: tuple[int, ...] = (0,), stdin: bytes | None = None) -> bytes:
+        return git(repo, *args, readonly=readonly, ok=ok, stdin=stdin)
     require(read_git("rev-parse", "--show-toplevel").decode().strip() == str(repo),
             "Use the repository root")
     head = read_git("rev-parse", "-q", "--verify", "HEAD", ok=(0, 1)).decode().strip() or "unborn"
