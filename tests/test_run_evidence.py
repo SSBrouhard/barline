@@ -178,7 +178,12 @@ class RunEvidenceTests(unittest.TestCase):
         self.git("sparse-checkout", "set", "a")
         self.assertFalse((self.repo / "b").exists())
         self.start_pr("true")
-        self.assertEqual(self.pr_codes(code=0), [])
+        # Git before 2.41 has no check-rules, so there the gate reports the absent file instead of trusting the flag.
+        known = subprocess.run(["git", "-C", str(self.repo), "sparse-checkout", "check-rules"],
+                               stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        self.assertEqual(self.pr_codes(code=0 if known else 1), [] if known else ["dirty-for-ci"])
+        if not known:
+            self.assertIn("b/f.txt", self.call("gate", "--task", "t", code=1)["holds"][0]["message"])
         # Inside a sparse checkout, a file its rules keep is still expected on disk.
         self.git("update-index", "--skip-worktree", "a/f.txt")
         (self.repo / "a" / "f.txt").unlink()
