@@ -228,5 +228,9 @@ def unpushed(repo: StrPath, now: Snapshot) -> str | None:
                    readonly=True, ok=(0, 1)).decode().strip()
     if not upstream:
         return f"Branch {now['branch']} has no upstream branch"
+    ref = git(repo, "rev-parse", "--symbolic-full-name", "@{upstream}", readonly=True).decode().strip()
+    if ref.startswith("refs/heads/"):
+        # Being level with another local branch says nothing about a push.
+        return f"Branch {now['branch']} tracks the local branch {ref[len('refs/heads/'):]}, not a remote one"
     ahead = int(git(repo, "rev-list", "--count", upstream + "..HEAD", readonly=True).decode())
     return f"HEAD is {ahead} commit{'s' if ahead != 1 else ''} ahead of its upstream branch" if ahead else None

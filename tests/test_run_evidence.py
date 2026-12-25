@@ -171,6 +171,18 @@ class RunEvidenceTests(unittest.TestCase):
         self.receipts()
         self.assertEqual(self.codes(code=0), [])
 
+    def test_push_rule_needs_a_remote_upstream(self):
+        self.commit(a__txt="x\n")
+        self.git("checkout", "-q", "-b", "feature", "--track", "main")
+        self.commit(a__txt="y\n")
+        self.git("branch", "-f", "main", "feature")
+        self.start_pr("true")
+        self.pass_checks()
+        self.receipts()
+        holds = self.call("gate", "--task", "t", code=1)["holds"]
+        self.assertEqual([h["code"] for h in holds], ["unpushed"])
+        self.assertIn("local branch main", holds[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
