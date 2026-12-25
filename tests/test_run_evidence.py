@@ -93,6 +93,20 @@ class RunEvidenceTests(unittest.TestCase):
             p.wait(timeout=15)
         self.assertEqual(self.call("run", "--task", "t", "--check", "c", code=1)["status"], "FAIL")
 
+    def test_inline_check_asks_for_an_explicit_shell(self):
+        self.commit(a__txt="x\n")
+        for spec in ("true && false", "echo ok; exit 1", "echo built | grep nope", "echo a\nfalse",
+                     "true||false", "echo x > out.txt", "true & false"):
+            with self.subTest(spec=spec):
+                self.assertIn("shell operator", self.quick("c=" + spec, code=2)["reason"])
+                self.assertFalse(self.state.exists())
+        # Quoted or escaped characters are ordinary arguments, and an explicit shell still works.
+        for index, spec in enumerate(("echo 'a && b' \"c | d\" e\\;f", "sh -c 'true && true'")):
+            with self.subTest(spec=spec):
+                self.call("start", "--task", f"ok-{index}", "--repo", self.repo, "--goal", "g", "--check", spec)
+        self.assertEqual(self.call("run", "--task", "ok-0", "--check", "check")["argv"],
+                         ["echo", "a && b", "c | d", "e;f"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,22 @@ def annotate(command: str, result: Any) -> None:
         print(f"::error title={_command_value(title, True)}::{_command_value(message)}", file=sys.stderr)
 
 
+def _shell_operator(raw: str) -> str | None:
+    """The first unquoted shell operator, which a run without a shell would pass on as an argument."""
+    quote = ""
+    chars = iter(raw.strip())
+    for ch in chars:
+        if ch == "\\" and quote != "'":
+            next(chars, None)
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "|&;<>\n":
+            return ch
+    return None
+
+
 def _parse_inline_checks(specs: Sequence[str], timeout: float) -> dict[str, CheckSpec]:
     require(type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0,
             "Check timeout must be a positive finite number")
@@ -73,6 +89,10 @@ def _parse_inline_checks(specs: Sequence[str], timeout: float) -> dict[str, Chec
         else:
             name, cmd = ("check" if index == 1 else f"check-{index}"), raw
         require(name and name not in checks, f"Duplicate or empty check name: {name}")
+        operator = _shell_operator(cmd)
+        # Without a shell, "&&" and "b" in "a && b" would only be arguments of a.
+        require(operator is None, f"Check {name} uses the shell operator {operator!r}, but checks run without a "
+                "shell. Pass one --check per command, quote the character, or name the shell: sh -c '...'")
         argv = shlex.split(cmd)
         require(argv, f"Check {name} command cannot be empty")
         checks[name] = {"argv": argv, "timeout_seconds": timeout}
