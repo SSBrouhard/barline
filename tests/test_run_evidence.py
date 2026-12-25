@@ -107,6 +107,37 @@ class RunEvidenceTests(unittest.TestCase):
         self.assertEqual(self.call("run", "--task", "ok-0", "--check", "check")["argv"],
                          ["echo", "a && b", "c | d", "e;f"])
 
+    def test_case_only_rename_needs_a_new_run(self):
+        self.commit(mod__py="X = 1\n", use__py="import mod\n")
+        if not (self.repo / "MOD.py").exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        self.git("config", "core.ignorecase", "true")
+        self.quick(f"c={sys.executable} -B use.py")
+        self.pass_checks()
+        self.assertEqual(self.codes(code=0), [])
+        os.rename(self.repo / "mod.py", self.repo / "Mod.py")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertIn("check-missing", self.codes())
+        self.assertEqual(self.call("run", "--task", "t", "--check", "c", code=1)["status"], "FAIL")
+        # The archive stores Git's names, so it could not be restored to this tree.
+        refused = self.call("checkpoint", "--task", "t", "--output", self.root / "cp.tar.gz", "--next", "n", code=2)
+        self.assertIn("mod.py is Mod.py on disk", refused["reason"])
+        os.rename(self.repo / "Mod.py", self.repo / "mod.py")
+        self.pass_checks()
+        self.assertEqual(self.codes(code=0), [])
+
+    def test_directory_case_rename_changes_the_fingerprint(self):
+        (self.repo / "pkg").mkdir()
+        (self.repo / "pkg" / "a.py").write_text("1\n")
+        self.commit()
+        if not (self.repo / "PKG").exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        self.git("config", "core.ignorecase", "true")
+        self.quick("c=true")
+        self.pass_checks()
+        os.rename(self.repo / "pkg", self.repo / "Pkg")
+        self.assertIn("check-missing", self.codes())
+
 
 if __name__ == "__main__":
     unittest.main()

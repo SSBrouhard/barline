@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import unicodedata
 from typing import IO, TYPE_CHECKING
 
 from barline.errors import Denied, require
@@ -58,6 +59,41 @@ def hash_stream(stream: IO[bytes]) -> str:
 def file_sha256(path: StrPath) -> str:
     with open(path, "rb") as stream:
         return hash_stream(stream)
+
+
+def _composed(name: bytes) -> str:
+    return unicodedata.normalize("NFC", os.fsdecode(name))
+
+
+def respelled(repo: StrPath, names: Iterable[bytes]) -> dict[bytes, bytes]:
+    """Listed paths whose on-disk name differs in letter case, mapped to that name.
+
+    A case-insensitive filesystem still opens mod.py after a rename to Mod.py, and Git reports no
+    change, yet imports and other machines see a different file."""
+    listings: dict[bytes, set[bytes]] = {}
+
+    def on_disk(parent: bytes, part: bytes) -> bytes:
+        if parent not in listings:
+            try:
+                listings[parent] = set(os.listdir(parent))
+            except OSError:
+                listings[parent] = set()
+        if part in listings[parent] or not os.path.lexists(os.path.join(parent, part)):
+            return part
+        # Git composes the Unicode names macOS may store decomposed; only a case difference counts.
+        wanted = _composed(part)
+        return next((name for name in sorted(listings[parent]) if _composed(name) != wanted and
+                     _composed(name).casefold() == wanted.casefold()), part)
+
+    found = {}
+    for raw in names:
+        parent, actual = os.fsencode(repo), []
+        for part in raw.split(b"/"):
+            actual.append(on_disk(parent, part))
+            parent = os.path.join(parent, part)
+        if b"/".join(actual) != raw:
+            found[raw] = b"/".join(actual)
+    return found
 
 
 def _snapshot_tree(repo: Path, read_git: Callable[..., bytes], head: str, branch: str,
@@ -125,6 +161,9 @@ def snapshot(repo: StrPath, readonly: bool = False) -> Snapshot:
     names = sorted(set(read_git("ls-files", "-z", "--cached", "--others",
                                 "--exclude-standard").split(b"\0")) - {b""})
     h = _snapshot_tree(repo, read_git, head, branch, names)
+    renamed = respelled(repo, names)
+    for raw, actual in sorted(renamed.items()):
+        h.update(b"\0on disk\0" + raw + b"\0" + actual)
     stage = read_git("ls-files", "-z", "--stage")
     h.update(len(stage).to_bytes(8, "big") + stage)
     # Include staged diff without HEAD so unborn repos work; porcelain diff omits intent-to-add

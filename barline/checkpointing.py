@@ -14,7 +14,7 @@ import tempfile
 from typing import IO, TYPE_CHECKING, Any, cast
 
 from barline.errors import CheckpointPublished, Denied, require
-from barline.fingerprint import GIT_DIFF_FLAGS, file_sha256, git, hash_stream, snapshot
+from barline.fingerprint import GIT_DIFF_FLAGS, file_sha256, git, hash_stream, respelled, snapshot
 from barline.holds import gate
 
 if TYPE_CHECKING:
@@ -79,6 +79,9 @@ def checkpoint(s: Session, t: Task, output: StrPath, note: str) -> CheckpointRes
     require(current["head"] != "unborn", "Cannot checkpoint a repository with no commits")
     require(not git(repo, "ls-files", "-u"),
             "Cannot checkpoint a repository with unresolved merge conflicts; resolve or abort first")
+    renamed = respelled(repo, [os.fsencode(name) for name in current["files"]])
+    require(not renamed, "Cannot checkpoint a case-only rename that Git has not recorded; stage it first: " +
+            ", ".join(f"{os.fsdecode(raw)} is {os.fsdecode(actual)} on disk" for raw, actual in sorted(renamed.items())))
     ita = [os.fsdecode(x) for x in git(repo, "diff-files", "-z", "--name-only", "--diff-filter=A").split(b"\0") if x]
     if ita:
         current["ita"] = sorted(ita)
