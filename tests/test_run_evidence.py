@@ -138,6 +138,39 @@ class RunEvidenceTests(unittest.TestCase):
         os.rename(self.repo / "pkg", self.repo / "Pkg")
         self.assertIn("check-missing", self.codes())
 
+    def test_clean_tree_rule_covers_flagged_files(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.tmp.cleanup()
+                self.setUp()
+                self.commit(a__txt="bad\n", b__txt="same\n")
+                self.add_remote()
+                self.git("push", "-qu", "origin", "main")
+                self.git("update-index", "--" + flag, "a.txt", "b.txt")
+                self.start_pr("true")
+                self.pass_checks()
+                self.receipts()
+                self.assertEqual(self.codes(code=0), [], "an unedited flagged file is clean")
+                (self.repo / "a.txt").write_text("good\n")
+                self.assertEqual(self.git("status", "--porcelain"), "")
+                self.pass_checks()
+                self.receipts()
+                holds = self.call("gate", "--task", "t", code=1)["holds"]
+                self.assertEqual([h["code"] for h in holds], ["dirty-for-ci"])
+                self.assertIn("a.txt", holds[0]["message"])
+                self.assertNotIn("b.txt", holds[0]["message"])
+
+    def test_sparse_checkout_is_a_clean_tree(self):
+        self.commit(a__txt="x\n", b__txt="y\n")
+        self.add_remote()
+        self.git("push", "-qu", "origin", "main")
+        self.git("update-index", "--skip-worktree", "b.txt")
+        (self.repo / "b.txt").unlink()
+        self.start_pr("true")
+        self.pass_checks()
+        self.receipts()
+        self.assertEqual(self.codes(code=0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

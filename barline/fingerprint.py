@@ -96,6 +96,44 @@ def respelled(repo: StrPath, names: Iterable[bytes]) -> dict[bytes, bytes]:
     return found
 
 
+def _hidden_edits(repo: Path, read_git: Callable[..., bytes], stage: bytes) -> list[str]:
+    """Edited files that `git status` skips because of an assume-unchanged or skip-worktree flag."""
+    tagged = [line for line in read_git("ls-files", "-z", "-v").split(b"\0") if line]
+    flagged = {line[2:]: line[:1] for line in tagged if line[:1] == b"S" or line[:1].islower()}
+    if not flagged:
+        return []
+    edited, regular = [], {}
+    for line in stage.split(b"\0"):
+        info, _, raw = line.partition(b"\t")
+        if raw not in flagged:
+            continue
+        mode, blob, _ = info.split(b" ")
+        try:
+            st = os.lstat(repo / os.fsdecode(raw))
+        except (FileNotFoundError, NotADirectoryError):
+            # A sparse checkout leaves skip-worktree files out on purpose.
+            if flagged[raw] == b"h":
+                edited.append(raw)
+            continue
+        if stat.S_ISLNK(st.st_mode) != (mode == b"120000") or (
+                stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o100) != (mode == b"100755")):
+            edited.append(raw)
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.fsencode(os.readlink(repo / os.fsdecode(raw)))
+            digest = hashlib.new("sha1" if len(blob) == 40 else "sha256", b"blob %d\0" % len(target) + target)
+            if digest.hexdigest().encode() != blob:
+                edited.append(raw)
+        else:
+            regular[raw] = blob
+    paths = list(regular)
+    for start in range(0, len(paths), 500):
+        # Git hashes them so its line-ending and clean filters apply, as they do for status.
+        chunk = paths[start:start + 500]
+        blobs = read_git("hash-object", "--", *map(os.fsdecode, chunk)).split()
+        edited += [raw for raw, blob in zip(chunk, blobs, strict=True) if blob != regular[raw]]
+    return [os.fsdecode(raw) for raw in sorted(edited)]
+
+
 def _snapshot_tree(repo: Path, read_git: Callable[..., bytes], head: str, branch: str,
                    names: Iterable[bytes]) -> HASH:
     h = hashlib.sha256((head + "\0" + branch).encode())
@@ -170,8 +208,13 @@ def snapshot(repo: StrPath, readonly: bool = False) -> Snapshot:
     # entries while stage includes them, distinguishing intent-to-add from staged empty blobs.
     h.update(read_git("diff", "--cached", "--binary", *GIT_DIFF_FLAGS))
     status = read_git("status", "--porcelain=v1", "--untracked-files=all").decode(errors="replace")
-    return {"head": head, "branch": branch, "fingerprint": "v2:" + h.hexdigest(), "dirty": bool(status),
-            "status": status, "files": [os.fsdecode(x) for x in names]}
+    hidden = [f"{os.fsdecode(raw)} (now {os.fsdecode(actual)})" for raw, actual in sorted(renamed.items())]
+    hidden += _hidden_edits(repo, read_git, stage)
+    result: Snapshot = {"head": head, "branch": branch, "fingerprint": "v2:" + h.hexdigest(),
+                        "dirty": bool(status or hidden), "status": status, "files": [os.fsdecode(x) for x in names]}
+    if hidden:
+        result["hidden"] = hidden
+    return result
 
 
 def unpushed(repo: StrPath, now: Snapshot) -> str | None:
