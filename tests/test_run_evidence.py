@@ -1,0 +1,98 @@
+"""Which evidence the gate accepts, checked through the real command line."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+CLI = Path(__file__).resolve().parents[1] / "lean.py"
+
+
+class RunEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.state = self.root / "session.json"
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Run evidence test")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], stderr=subprocess.DEVNULL, text=True)
+
+    def commit(self, **files):
+        for name, text in files.items():
+            (self.repo / name.replace("__", ".")).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fixture")
+
+    def command(self, *args, state=None):
+        return [sys.executable, "-B", str(CLI), "--state", str(state or self.state), *map(str, args)]
+
+    def call(self, *args, code=0, state=None):
+        p = subprocess.run(self.command(*args, state=state), capture_output=True, text=True)
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        return json.loads(p.stdout or p.stderr)
+
+    def quick(self, check, code=0, state=None):
+        return self.call("start", "--task", "t", "--repo", self.repo, "--goal", "g", "--check", check,
+                         code=code, state=state)
+
+    def pass_checks(self, check="c"):
+        self.assertEqual(self.call("run", "--task", "t", "--check", check)["status"], "PASS")
+        self.call("assess", "--task", "t", "--outcome", "met", "--evidence", "fixture")
+
+    def codes(self, code=1):
+        return [h["code"] for h in self.call("gate", "--task", "t", code=code)["holds"]]
+
+    def start_pr(self, *argv):
+        contract = self.root / "contract.json"
+        contract.write_text(json.dumps({
+            "goal": "g", "owner_request": "o", "mode": "pr",
+            "checks": {"c": {"argv": list(argv), "timeout_seconds": 10}},
+            "required_external": ["repo-ci", "final-adversarial-review"], "must_happen": ["x"],
+            "must_never": ["y"], "non_goals": ["z"], "policy_sources": ["p"]}))
+        self.call("init")
+        self.call("start", "--task", "t", "--repo", self.repo, "--contract", contract)
+
+    def receipts(self):
+        head = self.git("rev-parse", "HEAD").strip()
+        for kind in ("repo-ci", "final-adversarial-review"):
+            self.call("receipt", "--task", "t", "--kind", kind, "--reference", "https://example.invalid/1",
+                      "--head", head, "--result", "PASS", "--verified-by", "fixture")
+
+    def add_remote(self):
+        subprocess.check_call(["git", "init", "-q", "--bare", str(self.root / "remote.git")])
+        self.git("remote", "add", "origin", str(self.root / "remote.git"))
+
+    def test_runs_from_two_ledgers_take_turns_on_one_checkout(self):
+        # The second ledger's check edits a source file while it runs, as a mutation test does.
+        self.commit(v__txt="broken\n")
+        started, patch = self.root / "started", self.root / "patch.py"
+        patch.write_text("import pathlib, sys, time\np = pathlib.Path('v.txt'); old = p.read_text()\n"
+                         "p.write_text('fixed\\n'); pathlib.Path(sys.argv[1]).touch(); time.sleep(3); p.write_text(old)\n")
+        other = self.root / "other.json"
+        self.quick(f"c={sys.executable} -c \"import sys; sys.exit('fixed' not in open('v.txt').read())\"")
+        self.quick(f"patch={sys.executable} {patch} {started}", state=other)
+        p = subprocess.Popen(self.command("run", "--task", "t", "--check", "patch", state=other),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started.exists())
+            refused = self.call("run", "--task", "t", "--check", "c", code=2)
+            self.assertIn("already running", refused["reason"])
+        finally:
+            p.wait(timeout=15)
+        self.assertEqual(self.call("run", "--task", "t", "--check", "c", code=1)["status"], "FAIL")
+
+
+if __name__ == "__main__":
+    unittest.main()
