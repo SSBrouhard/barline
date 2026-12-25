@@ -142,7 +142,7 @@ def _snapshot_tree(repo: Path, read_git: Callable[..., bytes], head: str, branch
         h.update(len(raw).to_bytes(8, "big") + raw)
         try:
             st = os.lstat(path)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # The latter when a file replaced its directory.
             digest, mode = hashlib.sha256(b"").digest(), "deleted"
         else:
             if stat.S_ISLNK(st.st_mode):

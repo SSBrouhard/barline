@@ -183,6 +183,17 @@ class RunEvidenceTests(unittest.TestCase):
         self.assertEqual([h["code"] for h in holds], ["unpushed"])
         self.assertIn("local branch main", holds[0]["message"])
 
+    def test_tracked_directory_replaced_by_a_file_can_be_checked(self):
+        (self.repo / "pkg").mkdir()
+        (self.repo / "pkg" / "a.py").write_text("1\n")
+        self.commit()
+        (self.repo / "pkg" / "a.py").unlink()
+        (self.repo / "pkg").rmdir()
+        (self.repo / "pkg").write_text("now a file\n")
+        self.quick("c=true")
+        self.pass_checks()
+        self.assertEqual(self.codes(code=0), [])
+
 
 if __name__ == "__main__":
     unittest.main()
