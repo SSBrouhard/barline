@@ -51,11 +51,11 @@ class RunEvidenceTests(unittest.TestCase):
     def codes(self, code=1):
         return [h["code"] for h in self.call("gate", "--task", "t", code=code)["holds"]]
 
-    def start_pr(self, *argv):
+    def start_pr(self, *argv, **check):
         contract = self.root / "contract.json"
         contract.write_text(json.dumps({
             "goal": "g", "owner_request": "o", "mode": "pr",
-            "checks": {"c": {"argv": list(argv), "timeout_seconds": 10}},
+            "checks": {"c": {"argv": list(argv), "timeout_seconds": 10, **check}},
             "required_external": ["repo-ci", "final-adversarial-review"], "must_happen": ["x"],
             "must_never": ["y"], "non_goals": ["z"], "policy_sources": ["p"]}))
         self.call("init")
@@ -193,6 +193,61 @@ class RunEvidenceTests(unittest.TestCase):
         self.quick("c=true")
         self.pass_checks()
         self.assertEqual(self.codes(code=0), [])
+
+    def test_mode_and_symlink_changes_need_a_new_run(self):
+        self.commit(a__sh="echo a\n")
+        link = self.repo / "link"
+        link.symlink_to("a.sh")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "link")
+        self.quick("c=true")
+        self.pass_checks()
+        self.assertEqual(self.codes(code=0), [])
+        (self.repo / "a.sh").chmod(0o755)
+        self.assertIn("check-missing", self.codes(), "an executable bit can change what a check does")
+        (self.repo / "a.sh").chmod(0o644)
+        self.assertEqual(self.codes(code=0), [])
+        link.unlink()
+        link.symlink_to("b.sh")
+        self.assertIn("check-missing", self.codes(), "a link to another file is another tree")
+
+    def test_clean_tree_rule_covers_modes_and_links(self):
+        self.commit(a__sh="echo a\n")
+        (self.repo / "link").symlink_to("a.sh")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "link")
+        self.add_remote()
+        self.git("push", "-qu", "origin", "main")
+        self.git("update-index", "--assume-unchanged", "a.sh", "link")
+        self.start_pr("true")
+        (self.repo / "a.sh").chmod(0o755)
+        (self.repo / "link").unlink()
+        (self.repo / "link").symlink_to("b.sh")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.pass_checks()
+        self.receipts()
+        holds = self.call("gate", "--task", "t", code=1)["holds"]
+        self.assertEqual([h["code"] for h in holds], ["dirty-for-ci"])
+        for name in ("a.sh", "link"):
+            self.assertIn(name, holds[0]["message"])
+
+    def test_expected_exit_code_is_compared_exactly(self):
+        self.commit(a__txt="x\n")
+        self.start_pr("true", expected_exit=3)
+        self.assertEqual(self.call("run", "--task", "t", "--check", "c", code=1)["status"], "FAIL")
+
+    def test_repeat_check_needs_every_configured_run(self):
+        self.commit(a__txt="x\n")
+        self.add_remote()
+        self.git("push", "-qu", "origin", "main")
+        self.start_pr("true", repeat=3)
+        self.pass_checks()
+        self.receipts()
+        self.assertEqual(self.codes(code=0), [])
+        ledger = json.loads(self.state.read_text())
+        ledger["tasks"]["t"]["evidence"][-1]["runs"].pop()
+        self.state.write_text(json.dumps(ledger))
+        self.assertIn("check-missing", self.codes())
 
 
 if __name__ == "__main__":
