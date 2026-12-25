@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import unicodedata
 from typing import IO, TYPE_CHECKING
+import unicodedata
 
 from barline.errors import Denied, require
 
