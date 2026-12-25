@@ -84,7 +84,10 @@ def locked(path: StrPath, bound_ms: float = 10000) -> Iterator[Path]:
 
 @contextlib.contextmanager
 def run_guard(state_path: StrPath, repo: StrPath) -> Iterator[tuple[int, ...]]:
-    """Allow one run per checkout; yields the lock descriptors a check inherits to keep it fenced."""
+    """Allow one run per checkout; yields the lock descriptors a check inherits.
+
+    If the runner is killed, the lock lasts only while some process still holds those descriptors. A child
+    started with them closed (Python's subprocess default) does not, so a crash needs a manual check."""
     lockfile = run_lock_path(state_path, repo)
     lockfile.parent.mkdir(parents=True, exist_ok=True)
     with _flock(lockfile, fcntl.LOCK_EX, 0, RUN_BUSY, create=True) as handle:
