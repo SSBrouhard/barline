@@ -54,7 +54,7 @@ def _handle_term(signum: int, frame: FrameType | None) -> None:
 
 def launch(argv: list[str], cwd: StrPath, out: IO[bytes], timeout: float, e: CheckEvidence | dict[str, Any],
            s: Session | None, state_path: StrPath, persist: Callable[[], None] | None = None,
-           fence_fd: int | None = None) -> tuple[int | None, str]:
+           fence_fds: tuple[int, ...] = ()) -> tuple[int | None, str]:
     """Run one owned process group; returns (exit code, interruption detail)."""
     deadline = time.monotonic() + timeout
     _SPAWN_GUARD["active"] = True
@@ -62,7 +62,7 @@ def launch(argv: list[str], cwd: StrPath, out: IO[bytes], timeout: float, e: Che
     try:
         p = subprocess.Popen(
             argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-            start_new_session=True, pass_fds=(fence_fd,) if fence_fd is not None else (),
+            start_new_session=True, pass_fds=fence_fds,
         )
     finally:
         _SPAWN_GUARD["active"] = False
@@ -201,7 +201,7 @@ def split_execute(state_path: StrPath, task_id: str, name: str) -> CheckEvidence
     signal.signal(signal.SIGTERM, _handle_term)
     signal.signal(signal.SIGHUP, _handle_term)
     try:
-        with run_guard(state_path, repo) as fence:
+        with run_guard(state_path, repo) as fences:
             before = snapshot(repo)
             logs = logs_dir(state_path)
             logs.mkdir(exist_ok=True)
@@ -249,7 +249,7 @@ def split_execute(state_path: StrPath, task_id: str, name: str) -> CheckEvidence
                                           "detail": "Run started without a recorded completion"}
                             runs.append(run_record)
                         rc, detail = launch(c["argv"], repo, out, timeout, e, None, state_path,
-                                            persist=persist, fence_fd=fence.fileno())
+                                            persist=persist, fence_fds=fences)
                         if runs is not None:
                             run_record["exit_code"] = rc
                             if detail:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -20,6 +21,10 @@ if TYPE_CHECKING:
     from barline.shapes import JSONObject
 
 StrPath = str | os.PathLike[str]
+
+RUN_BUSY = "A check is already running on this checkout (or its orphan is still alive)"
+# Some network filesystems cannot lock a directory; the ledger's own run lock still applies there.
+NO_DIRECTORY_LOCK = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.ENOLCK, errno.EINVAL, errno.ENOSYS}
 
 
 def save(path: StrPath, value: object) -> None:
@@ -78,13 +83,28 @@ def locked(path: StrPath, bound_ms: float = 10000) -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def run_guard(state_path: StrPath, repo: StrPath) -> Iterator[IO[Any]]:
+def run_guard(state_path: StrPath, repo: StrPath) -> Iterator[tuple[int, ...]]:
+    """Allow one run per checkout; yields the lock descriptors a check inherits.
+
+    If the runner is killed, the lock lasts only while some process still holds those descriptors. A child
+    started with them closed (Python's subprocess default) does not, so a crash needs a manual check."""
     lockfile = run_lock_path(state_path, repo)
     lockfile.parent.mkdir(parents=True, exist_ok=True)
-    with _flock(lockfile, fcntl.LOCK_EX, 0,
-                "A check is already running on this checkout (or its orphan is still alive)",
-                create=True) as handle:
-        yield handle
+    with _flock(lockfile, fcntl.LOCK_EX, 0, RUN_BUSY, create=True) as handle:
+        # The lock file sits beside one ledger, so runs from another ledger meet on the checkout
+        # directory itself. Locking it writes nothing there.
+        checkout = os.open(Path(repo).resolve(), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(checkout, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Denied(RUN_BUSY) from None
+            except OSError as exc:
+                if exc.errno not in NO_DIRECTORY_LOCK:
+                    raise
+            yield handle.fileno(), checkout
+        finally:
+            os.close(checkout)
 
 
 def semantic_task_bytes(raw: bytes, task: str) -> bytes:

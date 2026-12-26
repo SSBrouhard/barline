@@ -71,9 +71,11 @@ class Snapshot(_SnapshotRequired, total=False):
     """Exact-tree identity of a checkout; `fingerprint` is `v2:`-prefixed for this version.
 
     A checkpoint's frozen snapshot also lists the intent-to-add paths (`ita`) it must restore.
+    `hidden` lists changes that `git status` does not report, which still make the tree dirty.
     """
 
     ita: list[str]
+    hidden: list[str]
 
 
 class RunRecord(TypedDict, total=False):

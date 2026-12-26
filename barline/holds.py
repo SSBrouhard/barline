@@ -129,7 +129,9 @@ def holds_for(t: Task, task_id: str, now: Snapshot, latest: dict[str, CheckEvide
         new_ci: list[Step] = [do("commit-or-clean", "Commit or clean the tree"),
                   do("consult-source", "Run CI on the new HEAD and read its result"), receipt(kind, ph("HEAD"))]
         if (ci_needs_clean and receipt_now and receipt_now["result"] == "PASS" and receipt_now.get("verified_by")):
-            holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree", new_ci))
+            unseen = now.get("hidden", [])
+            holds.append(hold("dirty-for-ci", "fixed", "Repository CI evidence needs a clean tree" +
+                              (f"; git status does not show changes to: {', '.join(unseen)}" if unseen else ""), new_ci))
         elif receipt_now and receipt_now["result"] == "FAIL":
             holds.append(hold("external-failed", "fixed", f"External requirement {kind} failed on this head",
                               [do("fix-cause", "Fix the cause"),
